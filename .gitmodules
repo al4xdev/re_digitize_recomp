@@ -1,0 +1,4 @@
+[submodule "portablekit"]
+	path = portablekit
+	url = https://github.com/zexk/PortableKit.git
+	branch = mgs

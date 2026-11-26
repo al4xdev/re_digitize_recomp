@@ -1,0 +1,23 @@
+# dados do jogo e derivados: nunca versionar
+game/
+*.iso
+*.cso
+*.chd
+*.zip
+*.xdelta
+
+# rascunho local
+.dumps/
+
+# documentacao interna: versionada num repo local proprio, nunca publicada
+.docs/
+.plan/
+
+# repos de terceiros, so para leitura
+.friends/
+
+# build e ambientes locais
+out/
+generated/
+.venv/
+__pycache__/
