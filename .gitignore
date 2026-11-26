@@ -19,5 +19,6 @@ game/
 # build e ambientes locais
 out/
 generated/
+analysis/
 .venv/
 __pycache__/
