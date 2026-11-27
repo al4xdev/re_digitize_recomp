@@ -10,6 +10,8 @@
 
 #include "psprecomp/elf32.hpp"
 
+#include <cstdint>
+
 namespace portablekit {
 namespace {
 
@@ -22,6 +24,25 @@ namespace {
 constexpr SaveFolder kSaveFolders[] = {
     {"NPJH50588", "Game data", true},
     {"NPJH50588INS", "Install data", false},
+};
+
+constexpr std::uint64_t kCodeUnitHashes[] = {
+#include "code_unit_hashes.inc"
+};
+
+// The English fan translation (Operation Decoded 1.1). Its EBOOT.BIN is the
+// plain, already relocated executable of the same module: a few hundred
+// instruction words differ from the Japanese one (layout constants, message
+// ids and some new routines), so it runs the Japanese corpus and the 16 KiB
+// units that differ run under the interpreter. Its text comes from the
+// disc image (ARCV0.BIN), which the installer takes from the same ISO.
+constexpr ProfileVariant kVariants[] = {
+    {
+        .key = "en-operation-decoded",
+        .name = "English translation (Operation Decoded 1.1)",
+        .executable_sha256 = "281076c9e88876c72874e80e34f19bb0fef54abf8b4573c650768814f52816e9",
+        .shares_main_corpus = true,
+    },
 };
 
 } // namespace
@@ -49,6 +70,7 @@ const GameProfile &game() {
         .decryption_tag = 0xD91613F0u,
         .decryption_key = {0xEB, 0xFF, 0x40, 0xD8, 0xB4, 0x1A, 0xE1, 0x66,
                            0x91, 0x3B, 0x8F, 0x64, 0xB6, 0xFC, 0xB7, 0x12},
+        .variants = kVariants,
 
         // The executable is a relocatable PRX (ELF type 0xFFA0) whose image
         // spans 0x37FC00 bytes with a 67,968-byte BSS, so at the default user
@@ -73,6 +95,8 @@ const GameProfile &game() {
         // default of 2 assumes 30 frames a second, which is what frame
         // interpolation presents between.
         .frame_vblanks = 3,
+
+        .code_unit_hashes = kCodeUnitHashes,
     };
     return profile;
 }

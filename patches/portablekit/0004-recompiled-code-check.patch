@@ -1,0 +1,209 @@
+Run the executable of a fan patch or translation on the recompiled code of the
+original: at load, hash the guest bytes each generated unit covers and compare
+them with a reference table the profile carries (GameProfile::code_unit_hashes).
+Units that differ are unregistered, so execution reaches the interpreter for
+them; the rest stays native. A ProfileVariant with shares_main_corpus runs the
+profile's corpus this way. The reference is written from the original
+executable with <PREFIX>_WRITE_CODE_HASHES=<file>, so the corpus needs no
+regeneration. <PREFIX>_NO_CODE_CHECK turns the check off.
+
+diff --git a/host/main.cpp b/host/main.cpp
+index de97933..27d931a 100644
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -37,6 +37,7 @@ inline constexpr const char *kBuildVersion = "unversioned";
+ #include <cstdint>
+ #include <cstdlib>
+ #include <filesystem>
++#include <fstream>
+ #include <iostream>
+ #include <limits>
+ #include <optional>
+@@ -320,6 +321,38 @@ int run_adhoc_server(int argc, char **argv) {
+     return 0;
+ }
+ 
++// The recompiled code was generated from one executable. When the executable
++// that loaded differs from it (a fan patch or translation of the same disc),
++// recompiled code for the spans that changed would run the old instructions:
++// those spans are unregistered, and the interpreter runs them from the
++// loaded words. Called with the image loaded and nothing yet patched in it.
++void check_recompiled_code(psprecomp::Runtime &runtime) {
++    // Writes the reference table a profile compiles in (GameProfile::code_unit_hashes).
++    if (const char *path = portablekit::env("WRITE_CODE_HASHES"); path != nullptr && *path != '\0') {
++        std::ofstream out(path, std::ios::trunc);
++        out << "// unit span " << runtime.generated_unit_span() << "\n";
++        for (const std::uint64_t hash : runtime.hash_generated_units()) out << "0x" << std::hex << hash << "ull,\n";
++        std::cout << "Code hashes written to " << path << "\n";
++        return;
++    }
++    if (portablekit::env_set("NO_CODE_CHECK")) {
++        std::cout << "Code check off (" << portablekit::env_name("NO_CODE_CHECK") << ")\n";
++        return;
++    }
++    const portablekit::ProfileVariant *variant = portablekit::active_variant();
++    const auto reference = portablekit::game().code_unit_hashes;
++    // The profile's own executable is the one the code came from; with no
++    // table there is nothing to compare against, and only an edition needs it.
++    if (reference.empty() && (variant == nullptr || !variant->shares_main_corpus)) return;
++    if (!psprecomp::interpreter_fallback_enabled()) {
++        std::cout << "Code check skipped: the interpreter is off, so changed code has nowhere to run.\n";
++        return;
++    }
++    const std::size_t disabled = runtime.disable_generated_units_differing(reference);
++    std::cout << "Code check: " << disabled << " recompiled unit(s) differ from the executable they were generated from"
++              << (disabled != 0u ? "; they run under the interpreter" : "") << "\n";
++}
++
+ } // namespace
+ 
+ // A program that wraps the port (the desktop app in apps/portablekit) compiles
+@@ -404,8 +437,9 @@ int main(int argc, char **argv) {
+         // recompiler fault from a system-layer one.
+         if (std::getenv("PSPRECOMP_NO_AOT") != nullptr) {
+             std::cout << "PSPRECOMP_NO_AOT: recompiled code not registered; it runs under the interpreter.\n";
+-        } else if (known_executable && variant == nullptr) {
++        } else if (known_executable && (variant == nullptr || variant->shares_main_corpus)) {
+             psprecomp::register_generated_functions(runtime);
++            check_recompiled_code(runtime);
+         } else if (variant != nullptr) {
+             // An edition's corpus is a library of its own (generated-variants/<key>/).
+             const std::filesystem::path library = portablekit::variant_corpus_path(*variant);
+diff --git a/host/profile.hpp b/host/profile.hpp
+index 75bbb35..f9570f5 100644
+--- a/host/profile.hpp
++++ b/host/profile.hpp
+@@ -151,6 +151,13 @@ struct ProfileVariant {
+     void (*register_extra_hle)(HleRegistrar &) = nullptr;
+     void (*patch_loaded_image)(psprecomp::Runtime &, const psprecomp::Elf32Image &) = nullptr;
+     std::span<const std::uint32_t> overlay_slots = {};
++    // True: the edition has no corpus of its own and runs the profile's, which
++    // is right for a patch that changes little code. At load the framework
++    // compares each span of recompiled code with the words it was generated
++    // from (GameProfile::code_unit_hashes) and runs the spans that differ
++    // under the interpreter. Needs the executable to be laid out like the
++    // profile's own (same load base and size); the interpreter has to be on.
++    bool shares_main_corpus = false;
+ };
+ 
+ struct GameProfile {
+@@ -351,6 +358,14 @@ struct GameProfile {
+     // Where the game caches the glyphs it has drawn. Null: a font changed while
+     // the game runs applies to text the game has not drawn yet.
+     const GlyphCacheLayout *glyph_cache = nullptr;
++
++    // --- Editions that share the corpus ----------------------------------------
++    // For each unit of the main corpus (by index), the FNV-1a hash of the
++    // guest bytes it covers, taken right after the executable it was generated
++    // from is loaded. A variant with shares_main_corpus is checked against it.
++    // Write it with <env_prefix>_WRITE_CODE_HASHES=<file> on a run of the
++    // original executable; the file is a list of 64-bit constants.
++    std::span<const std::uint64_t> code_unit_hashes = {};
+ };
+ 
+ // Defined by the port, exactly once. Everything under host/ reads the game
+diff --git a/include/psprecomp/runtime.hpp b/include/psprecomp/runtime.hpp
+index 7c71c64..72b6ecc 100644
+--- a/include/psprecomp/runtime.hpp
++++ b/include/psprecomp/runtime.hpp
+@@ -8,6 +8,7 @@
+ #include <cstdint>
+ #include <filesystem>
+ #include <functional>
++#include <span>
+ #include <string>
+ #include <string_view>
+ #include <type_traits>
+@@ -112,6 +113,24 @@ public:
+     // Removes every registration in [start, end). A profile calls this before
+     // installing a different overlay into the same guest address window.
+     void unregister_functions(std::uint32_t start, std::uint32_t end);
++    // The generated code covers fixed-size spans of the executable (its
++    // units). A fan patch or another edition of the same executable changes
++    // some words of it; recompiled code for a span whose words changed would
++    // run the old instructions. These two let the host find those spans and
++    // hand them to the interpreter.
++    //
++    // hash_generated_units(): one 64-bit hash of the guest words each
++    // registered unit covers, by unit index (0 for an index with no unit).
++    // Call it right after the image is loaded, before anything patches it.
++    // generated_unit_span(): the span's length, 0 when no unit is registered.
++    [[nodiscard]] std::vector<std::uint64_t> hash_generated_units() const;
++    [[nodiscard]] std::uint32_t generated_unit_span() const noexcept { return generated_unit_span_; }
++    // Unregisters every unit whose hash differs from reference[unit index], so
++    // execution reaching it falls back to the interpreter, and returns how
++    // many it unregistered. A unit past the end of `reference` counts as
++    // differing. Import wrappers and host overrides registered inside a unit
++    // stay.
++    std::size_t disable_generated_units_differing(std::span<const std::uint64_t> reference);
+     void register_native_fast_path(std::uint32_t address, NativeFastPath function);
+     void invoke_native_fast_path(std::uint32_t address, AllegrexContext &ctx);
+ 
+diff --git a/src/runtime.cpp b/src/runtime.cpp
+index c620a0a..c9ef86d 100644
+--- a/src/runtime.cpp
++++ b/src/runtime.cpp
+@@ -1234,6 +1234,63 @@ void Runtime::unregister_functions(std::uint32_t start, std::uint32_t end) {
+     }
+ }
+ 
++std::vector<std::uint64_t> Runtime::hash_generated_units() const {
++    std::size_t count = 0u;
++    for (std::size_t index = 0; index < kGeneratedUnitFastCapacity; ++index)
++        if (generated_unit_entries_[index] != nullptr) count = index + 1u;
++    std::vector<std::uint64_t> hashes(count, 0u);
++    if (generated_unit_span_ == 0u) return hashes;
++    for (std::size_t index = 0; index < count; ++index) {
++        if (generated_unit_entries_[index] == nullptr) continue;
++        const std::uint32_t address = generated_unit_base_ + static_cast<std::uint32_t>(index) * generated_unit_span_;
++        const std::uint8_t *bytes = memory_.raw_pointer(address, generated_unit_span_);
++        if (bytes == nullptr) continue;
++        // FNV-1a: it only has to tell edited code from the original one.
++        std::uint64_t hash = 0xCBF29CE484222325ull;
++        for (std::uint32_t i = 0; i < generated_unit_span_; ++i) hash = (hash ^ bytes[i]) * 0x100000001B3ull;
++        hashes[index] = hash;
++    }
++    return hashes;
++}
++
++std::size_t Runtime::disable_generated_units_differing(std::span<const std::uint64_t> reference) {
++    const std::vector<std::uint64_t> current = hash_generated_units();
++    std::vector<std::uint8_t> differs(current.size(), 0u);
++    std::size_t disabled = 0u;
++    for (std::size_t index = 0; index < current.size(); ++index) {
++        if (generated_unit_entries_[index] == nullptr) continue;
++        if (index < reference.size() && reference[index] == current[index]) continue;
++        differs[index] = 1u;
++        // Same poisoning a host override of one entry does: calls chained
++        // straight into the unit unwind to the exact-PC dispatcher.
++        generated_unit_disabled_[index] = 1u;
++        generated_units_[index] = nullptr;
++        generated_unit_entries_[index] = nullptr;
++        ++disabled;
++    }
++    if (disabled == 0u) return 0u;
++    for (auto it = functions_.begin(); it != functions_.end();) {
++        const std::uint32_t c = memory_.canonical(it->first);
++        const std::size_t index = c >= generated_unit_base_ ? (c - generated_unit_base_) / generated_unit_span_ : 0u;
++        // Only the unit's own entries: an import wrapper or a host override
++        // inside the span is not recompiled guest code and stays registered.
++        if (c < generated_unit_base_ || index >= differs.size() || differs[index] == 0u ||
++            !it->second.name.starts_with("recomp_unit_")) {
++            ++it;
++            continue;
++        }
++        if (c >= direct_base_) {
++            const std::size_t slot = static_cast<std::size_t>(c - direct_base_) / 4u;
++            if (slot < direct_functions_.size()) {
++                direct_functions_[slot] = nullptr;
++                direct_chainable_[slot] = nullptr;
++            }
++        }
++        it = functions_.erase(it);
++    }
++    return disabled;
++}
++
+ void Runtime::register_native_fast_path(std::uint32_t address, NativeFastPath function) {
+     const std::uint32_t canonical_address = memory_.canonical(address);
+     if (!function) {
