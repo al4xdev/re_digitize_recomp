@@ -12,7 +12,14 @@ add_subdirectory(hle/redigitize)
 
 portablekit_add_game(ReDigitizeNative
     PROFILE_DIR "${CMAKE_CURRENT_SOURCE_DIR}"
-    SOURCES host/redigitize_profile.cpp)
+    SOURCES host/redigitize_profile.cpp host/strings.cpp)
+
+add_executable(redigitize_strings_tests
+    tests/strings_tests.cpp
+    host/strings.cpp)
+target_compile_features(redigitize_strings_tests PRIVATE cxx_std_20)
+target_include_directories(redigitize_strings_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/host")
+set_target_properties(redigitize_strings_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 add_custom_command(TARGET ReDigitizeNative POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ReDigitizeNative>/patches"

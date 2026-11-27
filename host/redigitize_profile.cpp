@@ -6,11 +6,19 @@
 // PSP_GAME/PARAM.SFO, the hashes from the files themselves, the tag from
 // offset 0xD0 of EBOOT.BIN.
 
+#include "app_paths.hpp"
+#include "install/user_data.hpp"
 #include "profile.hpp"
+#include "strings.hpp"
 
 #include "psprecomp/elf32.hpp"
 
 #include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <system_error>
+#include <vector>
 
 namespace portablekit {
 namespace {
@@ -66,6 +74,56 @@ constexpr DiscPatch kDiscPatches[] = {
     },
 };
 
+void init_strings(psprecomp::Runtime &, const psprecomp::Elf32Image &) {
+    auto &store = redigitize::strings();
+    store.clear();
+    const char *lang_env = portablekit::env("LANG");
+    std::vector<std::string> chain =
+        (lang_env != nullptr && *lang_env != '\0') ? redigitize::parse_language_list(lang_env)
+                                                   : std::vector<std::string>{"en", "ja"};
+    if (chain.empty()) chain = {"en", "ja"};
+    store.set_fallback_chain(chain);
+
+    std::vector<std::filesystem::path> dirs;
+    if (const char *dir_env = portablekit::env("STRINGS_DIR"); dir_env != nullptr && *dir_env != '\0')
+        dirs.push_back(portablekit::install::path_from_utf8(dir_env));
+    dirs.push_back(portablekit::install::user_data_directory() / "strings");
+    if (const auto exe_dir = portablekit::executable_directory(); !exe_dir.empty())
+        dirs.push_back(exe_dir / "strings");
+
+    std::error_code ec;
+    for (const auto &dir : dirs) {
+        const auto aliases = dir / "aliases.json";
+        if (std::filesystem::is_regular_file(aliases, ec)) store.load_aliases_file(aliases);
+    }
+
+    std::vector<std::pair<std::string, std::size_t>> loaded;
+    for (const std::string &lang : chain) {
+        for (const auto &dir : dirs) {
+            const auto file = dir / (lang + ".json");
+            if (std::filesystem::is_regular_file(file, ec)) {
+                loaded.emplace_back(lang, store.load_language_file(lang, file));
+                break;
+            }
+        }
+    }
+
+    if (!loaded.empty()) {
+        std::cout << "[strings] loaded ";
+        for (std::size_t i = 0; i < loaded.size(); ++i) {
+            if (i > 0u) std::cout << ", ";
+            std::cout << loaded[i].first << " (" << loaded[i].second << ")";
+        }
+        std::cout << "; fallback: ";
+        for (std::size_t i = 0; i < chain.size(); ++i) {
+            if (i > 0u) std::cout << " -> ";
+            std::cout << chain[i];
+        }
+        if (store.alias_count() > 0u) std::cout << "; aliases: " << store.alias_count();
+        std::cout << "\n";
+    }
+}
+
 } // namespace
 
 const GameProfile &game() {
@@ -111,6 +169,8 @@ const GameProfile &game() {
         .save_folders = kSaveFolders,
 
         .adhoc_product_code = "NPJH50588",
+
+        .patch_loaded_image = &init_strings,
 
         // The game's own frame is 3 vblanks long: the perf line reads
         // "game 20.0" at 100% speed in the menus and in the field alike. The
