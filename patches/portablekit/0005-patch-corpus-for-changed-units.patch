@@ -1,0 +1,242 @@
+Run the units a patched executable changes natively, from recompiled code of
+the patched executable itself, instead of under the interpreter.
+
+<profile>/generated-patches/<key>/ holds psp_recomp output for only the units
+of another executable (a fan patch of the same disc) that differ from the
+profile's corpus. portablekit_add_game() compiles each directory into an
+object library linked into the program, and writes patch_corpora() (host/
+patch_corpora.hpp) listing them with the SHA-256 of the executable they came
+from. The units chain into the main corpus's, so a shared library (an
+edition's corpus) cannot hold them; a prelude.hpp in the directory, included
+first in every file, keeps their symbols apart from the main corpus's, and the
+registry's two entry points are renamed per key.
+
+After the code check disables the units that differ, the patch corpus whose
+SHA-256 is the loaded executable's registers its units over them; only the
+units it does not hold stay with the interpreter, and the Code check line says
+how many. <PREFIX>_NO_PATCH_CORPUS turns it off. With the interpreter off the
+check now runs when a patch corpus matches, since the changed code has
+somewhere to run. Runtime::generated_unit_count() counts the registered units.
+
+diff --git a/cmake/PortableKit.cmake b/cmake/PortableKit.cmake
+index 5ecccdc..53b35ff 100644
+--- a/cmake/PortableKit.cmake
++++ b/cmake/PortableKit.cmake
+@@ -488,6 +488,80 @@ inline constexpr const char *kBuildLabel = \"${PORTABLEKIT_BUILD_LABEL}\";
+     target_sources(${target} PRIVATE "${nids_inc}")
+     target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated_nids")
+ 
++    # Patch corpora: <profile>/generated-patches/<key>/ holds psp_recomp output
++    # for only the units of another executable (a fan patch of the same disc)
++    # that differ from the profile's corpus. Its units chain into the main
++    # corpus's, so they are linked into the program instead of loaded as a
++    # library (host/patch_corpora.hpp). A tool that fills the directory keeps
++    # the symbols of the units it holds apart from the main corpus's, by an
++    # optional prelude.hpp, which is included first in every file of it; the
++    # registry's register_generated_functions() and
++    # generated_corpus_source_sha256() are renamed here.
++    file(GLOB patch_sources CONFIGURE_DEPENDS "${GAME_PROFILE_DIR}/generated-patches/*/*.cpp")
++    set(patch_keys)
++    foreach(patch_source IN LISTS patch_sources)
++        get_filename_component(patch_dir "${patch_source}" DIRECTORY)
++        get_filename_component(patch_key "${patch_dir}" NAME)
++        list(APPEND patch_keys "${patch_key}")
++    endforeach()
++    list(REMOVE_DUPLICATES patch_keys)
++    set(patch_declarations)
++    set(patch_table)
++    foreach(patch_key IN LISTS patch_keys)
++        string(MAKE_C_IDENTIFIER "${patch_key}" patch_id)
++        set(patch_dir "${GAME_PROFILE_DIR}/generated-patches/${patch_key}")
++        file(GLOB patch_key_sources CONFIGURE_DEPENDS "${patch_dir}/*.cpp")
++        set(patch_target "${target}_patch_${patch_id}")
++        add_library(${patch_target} OBJECT ${patch_key_sources})
++        target_compile_features(${patch_target} PRIVATE cxx_std_20)
++        target_include_directories(${patch_target} PRIVATE "${PORTABLEKIT_ROOT}/include" "${patch_dir}")
++        target_compile_definitions(${patch_target} PRIVATE
++            register_generated_functions=portablekit_patch_register_${patch_id}
++            generated_corpus_source_sha256=portablekit_patch_sha256_${patch_id})
++        if(EXISTS "${patch_dir}/prelude.hpp")
++            if(MSVC)
++                target_compile_options(${patch_target} PRIVATE "/FI${patch_dir}/prelude.hpp")
++            else()
++                target_compile_options(${patch_target} PRIVATE -include "${patch_dir}/prelude.hpp")
++            endif()
++        endif()
++        if(generated_options)
++            target_compile_options(${patch_target} PRIVATE ${generated_options})
++        elseif(MSVC)
++            target_compile_options(${patch_target} PRIVATE /O${PSPRECOMP_GENERATED_OPT_LEVEL} /bigobj)
++        else()
++            target_compile_options(${patch_target} PRIVATE -O${PSPRECOMP_GENERATED_OPT_LEVEL} -g0)
++        endif()
++        set_target_properties(${patch_target} PROPERTIES JOB_POOL_COMPILE psprecomp_generated)
++        _portablekit_inherit_settings(${patch_target})
++        target_sources(${target} PRIVATE $<TARGET_OBJECTS:${patch_target}>)
++        string(APPEND patch_declarations
++            "const char *portablekit_patch_sha256_${patch_id}();\n"
++            "void portablekit_patch_register_${patch_id}(CorpusRuntime &);\n")
++        string(APPEND patch_table
++            "    {\"${patch_key}\", &psprecomp::portablekit_patch_sha256_${patch_id},"
++            " &psprecomp::portablekit_patch_register_${patch_id}},\n")
++        message(STATUS "${target}: patch corpus ${patch_key}")
++    endforeach()
++    set(patch_corpora_cpp "${CMAKE_CURRENT_BINARY_DIR}/generated_patch_corpora/patch_corpora.cpp")
++    if(patch_keys)
++        set(patch_table_body "static const PatchCorpus kTable[] = {\n${patch_table}};\n    return kTable;")
++    else()
++        set(patch_table_body "return {};")
++    endif()
++    file(CONFIGURE OUTPUT "${patch_corpora_cpp}" CONTENT
++"#include \"patch_corpora.hpp\"
++namespace psprecomp {
++${patch_declarations}}
++namespace portablekit {
++std::span<const PatchCorpus> patch_corpora() {
++    ${patch_table_body}
++}
++}
++")
++    target_sources(${target} PRIVATE "${patch_corpora_cpp}")
++    set_source_files_properties("${patch_corpora_cpp}" PROPERTIES INCLUDE_DIRECTORIES "${PORTABLEKIT_ROOT}/host;${PORTABLEKIT_ROOT}/include")
++
+     # A release build runs from wherever it is unpacked: it has no fallback to
+     # this checkout's game directory, and on Linux it finds the libraries it
+     # ships in lib/ next to the executable and nothing else.
+diff --git a/host/main.cpp b/host/main.cpp
+index 27d931a..3f94eee 100644
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "app_paths.hpp"
+ #include "corpus_library.hpp"
++#include "patch_corpora.hpp"
+ 
+ #include "adhoc/client.hpp"
+ #include "adhoc/discovery.hpp"
+@@ -34,6 +35,7 @@ inline constexpr const char *kBuildVersion = "unversioned";
+ #include <cerrno>
+ #include <chrono>
+ #include <csignal>
++#include <algorithm>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <filesystem>
+@@ -326,7 +328,7 @@ int run_adhoc_server(int argc, char **argv) {
+ // recompiled code for the spans that changed would run the old instructions:
+ // those spans are unregistered, and the interpreter runs them from the
+ // loaded words. Called with the image loaded and nothing yet patched in it.
+-void check_recompiled_code(psprecomp::Runtime &runtime) {
++void check_recompiled_code(psprecomp::Runtime &runtime, const std::string &executable_sha256) {
+     // Writes the reference table a profile compiles in (GameProfile::code_unit_hashes).
+     if (const char *path = portablekit::env("WRITE_CODE_HASHES"); path != nullptr && *path != '\0') {
+         std::ofstream out(path, std::ios::trunc);
+@@ -344,13 +346,32 @@ void check_recompiled_code(psprecomp::Runtime &runtime) {
+     // The profile's own executable is the one the code came from; with no
+     // table there is nothing to compare against, and only an edition needs it.
+     if (reference.empty() && (variant == nullptr || !variant->shares_main_corpus)) return;
+-    if (!psprecomp::interpreter_fallback_enabled()) {
++    // Recompiled code generated from this very executable for the units that
++    // differ (generated-patches/<key>/): it runs them natively. Only the code
++    // that has none needs the interpreter.
++    const portablekit::PatchCorpus *patch = nullptr;
++    if (!portablekit::env_set("NO_PATCH_CORPUS"))
++        for (const portablekit::PatchCorpus &candidate : portablekit::patch_corpora())
++            if (executable_sha256 == candidate.source_sha256()) patch = &candidate;
++    if (!psprecomp::interpreter_fallback_enabled() && patch == nullptr) {
+         std::cout << "Code check skipped: the interpreter is off, so changed code has nowhere to run.\n";
+         return;
+     }
+     const std::size_t disabled = runtime.disable_generated_units_differing(reference);
+-    std::cout << "Code check: " << disabled << " recompiled unit(s) differ from the executable they were generated from"
+-              << (disabled != 0u ? "; they run under the interpreter" : "") << "\n";
++    std::size_t native = 0u;
++    if (patch != nullptr) {
++        const std::size_t before = runtime.generated_unit_count();
++        patch->register_all(runtime);
++        native = std::min(disabled, runtime.generated_unit_count() - before);
++    }
++    std::cout << "Code check: " << disabled << " recompiled unit(s) differ from the executable they were generated from";
++    if (patch != nullptr) std::cout << "; patch corpus " << patch->key << " supplies " << native << " of them";
++    if (disabled > native) {
++        std::cout << "; " << (disabled - native) << " run under the interpreter";
++        if (!psprecomp::interpreter_fallback_enabled())
++            std::cout << " (PSPRECOMP_NO_INTERPRETER is set, so that code cannot run)";
++    }
++    std::cout << "\n";
+ }
+ 
+ } // namespace
+@@ -439,7 +460,7 @@ int main(int argc, char **argv) {
+             std::cout << "PSPRECOMP_NO_AOT: recompiled code not registered; it runs under the interpreter.\n";
+         } else if (known_executable && (variant == nullptr || variant->shares_main_corpus)) {
+             psprecomp::register_generated_functions(runtime);
+-            check_recompiled_code(runtime);
++            check_recompiled_code(runtime, sha256);
+         } else if (variant != nullptr) {
+             // An edition's corpus is a library of its own (generated-variants/<key>/).
+             const std::filesystem::path library = portablekit::variant_corpus_path(*variant);
+diff --git a/host/patch_corpora.hpp b/host/patch_corpora.hpp
+new file mode 100644
+index 0000000..7a20e3a
+--- /dev/null
++++ b/host/patch_corpora.hpp
+@@ -0,0 +1,26 @@
++#pragma once
++
++// Recompiled code for the units of an edition's executable that differ from
++// the profile's own, linked into the program (portablekit_add_game() builds
++// <profile>/generated-patches/<key>/ into one). Unlike an edition's corpus
++// library (corpus_library.hpp) it is not a library of its own: its units chain
++// into the main corpus's, so they have to resolve against it at link time.
++
++#include "psprecomp/corpus_abi.hpp"
++
++#include <span>
++
++namespace portablekit {
++
++struct PatchCorpus {
++    const char *key;
++    // SHA-256 of the executable the code was generated from.
++    const char *(*source_sha256)();
++    void (*register_all)(psprecomp::CorpusRuntime &);
++};
++
++// Defined by a file portablekit_add_game() writes into the build directory;
++// empty when the profile has no generated-patches/.
++[[nodiscard]] std::span<const PatchCorpus> patch_corpora();
++
++} // namespace portablekit
+diff --git a/include/psprecomp/runtime.hpp b/include/psprecomp/runtime.hpp
+index 72b6ecc..ad487e1 100644
+--- a/include/psprecomp/runtime.hpp
++++ b/include/psprecomp/runtime.hpp
+@@ -125,6 +125,8 @@ public:
+     // generated_unit_span(): the span's length, 0 when no unit is registered.
+     [[nodiscard]] std::vector<std::uint64_t> hash_generated_units() const;
+     [[nodiscard]] std::uint32_t generated_unit_span() const noexcept { return generated_unit_span_; }
++    // How many units have recompiled code registered right now.
++    [[nodiscard]] std::size_t generated_unit_count() const noexcept;
+     // Unregisters every unit whose hash differs from reference[unit index], so
+     // execution reaching it falls back to the interpreter, and returns how
+     // many it unregistered. A unit past the end of `reference` counts as
+diff --git a/src/runtime.cpp b/src/runtime.cpp
+index c9ef86d..940c648 100644
+--- a/src/runtime.cpp
++++ b/src/runtime.cpp
+@@ -1253,6 +1253,13 @@ std::vector<std::uint64_t> Runtime::hash_generated_units() const {
+     return hashes;
+ }
+ 
++std::size_t Runtime::generated_unit_count() const noexcept {
++    std::size_t count = 0u;
++    for (std::size_t index = 0; index < kGeneratedUnitFastCapacity; ++index)
++        if (generated_unit_entries_[index] != nullptr) ++count;
++    return count;
++}
++
+ std::size_t Runtime::disable_generated_units_differing(std::span<const std::uint64_t> reference) {
+     const std::vector<std::uint64_t> current = hash_generated_units();
+     std::vector<std::uint8_t> differs(current.size(), 0u);
