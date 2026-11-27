@@ -8,6 +8,7 @@
 
 #include "app_paths.hpp"
 #include "camera_driver.hpp"
+#include "gameplay_mods.hpp"
 #include "gpu/frame_interpolation.hpp"
 #include "install/user_data.hpp"
 #include "profile.hpp"
@@ -139,6 +140,7 @@ void init_strings() {
 void patch_loaded_image(psprecomp::Runtime &runtime, const psprecomp::Elf32Image &) {
     init_strings();
     redigitize::install_camera_hooks(runtime);
+    redigitize::install_gameplay_mods(runtime);
 }
 
 } // namespace
