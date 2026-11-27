@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: Repository Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check for forbidden game files
+        run: |
+          forbidden=$(git ls-files | grep -iE '\.(iso|cso|chd|elf|bin)$' || true)
+          if [ -n "$forbidden" ]; then
+            echo "Forbidden game files tracked:"
+            echo "$forbidden"
+            exit 1
+          fi
+
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (GCC)
+            os: ubuntu-24.04
+            generator: Ninja
+          - name: Windows (MSVC)
+            os: windows-2022
+            generator: Visual Studio 17 2022
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Apply PortableKit patches
+        shell: bash
+        run: bash scripts/apply_patches.sh
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: >
+          sudo apt-get update &&
+          sudo apt-get install -y ninja-build pkg-config libsdl2-dev libvulkan-dev
+
+      - name: Configure
+        run: >
+          cmake -S . -B out -G "${{ matrix.generator }}"
+          -DCMAKE_BUILD_TYPE=Release
+          -DPSPRECOMP_CCACHE=OFF
+          -DPSPRECOMP_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build out --config Release --parallel 2
+
+      - name: Run CTest
+        run: ctest --test-dir out --build-config Release --output-on-failure --timeout 300
+
+      - name: Run Python tools tests
+        shell: bash
+        env:
+          PYTHONPATH: tools/src
+        run: python -m unittest discover -s tools/tests -v || python3 -m unittest discover -s tools/tests -v
