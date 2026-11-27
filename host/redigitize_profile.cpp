@@ -67,6 +67,12 @@ const GameProfile &game() {
         .save_folders = kSaveFolders,
 
         .adhoc_product_code = "NPJH50588",
+
+        // The game's own frame is 3 vblanks long: the perf line reads
+        // "game 20.0" at 100% speed in the menus and in the field alike. The
+        // default of 2 assumes 30 frames a second, which is what frame
+        // interpolation presents between.
+        .frame_vblanks = 3,
     };
     return profile;
 }
