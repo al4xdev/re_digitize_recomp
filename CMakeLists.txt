@@ -13,3 +13,12 @@ add_subdirectory(hle/redigitize)
 portablekit_add_game(ReDigitizeNative
     PROFILE_DIR "${CMAKE_CURRENT_SOURCE_DIR}"
     SOURCES host/redigitize_profile.cpp)
+
+add_custom_command(TARGET ReDigitizeNative POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ReDigitizeNative>/patches"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/operation-decoded/data/031400B3FEBB5C3B7CC5C83776C119F7_sub.xdelta"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/operation-decoded/data/031400B3FEBB5C3B7CC5C83776C119F7_dub.xdelta"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/operation-decoded/license.txt"
+        "$<TARGET_FILE_DIR:ReDigitizeNative>/patches"
+    COMMENT "Copying translation patches")

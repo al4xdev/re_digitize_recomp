@@ -1,0 +1,1228 @@
+Support bundled VCDIFF (xdelta3) disc patches in the installer and
+refuse already-modified images when a profile marks a variant as derived.
+
+- Add streaming psprecomp::Sha256 so large disc images are hashed in 4 MiB
+  chunks instead of being read whole into memory.
+- Add an RFC 3284 VCDIFF decoder (host/install/vcdiff.{hpp,cpp}) with
+  Adler-32 window verification and unit tests (tests/vcdiff_tests.cpp).
+- Add GameProfile::disc_patches, ProfileVariant::accept_at_install, and
+  bundled_patch_directory() so ports can bundle patches applied during
+  setup and reject pre-patched images with a clear message.
+- Add patch selection to SetupScreens, DialogUi, and --install --patch.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6fcfc08..508af77 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -587,4 +587,14 @@ if(PSPRECOMP_BUILD_TESTS)
+     target_link_libraries(portablekit_keys_file_tests PRIVATE psprecomp_core)
+     set_target_properties(portablekit_keys_file_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+     add_test(NAME portablekit_keys_file_tests COMMAND portablekit_keys_file_tests)
++
++    add_executable(portablekit_vcdiff_tests
++        "${PORTABLEKIT_ROOT}/tests/vcdiff_tests.cpp"
++        "${PORTABLEKIT_ROOT}/host/install/vcdiff.cpp")
++    target_compile_features(portablekit_vcdiff_tests PRIVATE cxx_std_20)
++    target_include_directories(portablekit_vcdiff_tests PRIVATE
++        "${PORTABLEKIT_ROOT}/host" "${PORTABLEKIT_ROOT}/include")
++    target_link_libraries(portablekit_vcdiff_tests PRIVATE psprecomp_core)
++    set_target_properties(portablekit_vcdiff_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
++    add_test(NAME portablekit_vcdiff_tests COMMAND portablekit_vcdiff_tests)
+ endif()
+diff --git a/cmake/PortableKit.cmake b/cmake/PortableKit.cmake
+index 53b35ff..f7b6f76 100644
+--- a/cmake/PortableKit.cmake
++++ b/cmake/PortableKit.cmake
+@@ -91,6 +91,7 @@ set(PORTABLEKIT_HOST_SOURCES
+     host/install/installer.cpp
+     host/install/installer_dialogs.cpp
+     host/install/user_data.cpp
++    host/install/vcdiff.cpp
+     host/settings/settings.cpp
+     third_party/tiny_aes/aes.c
+     CACHE INTERNAL "PortableKit system-layer sources, relative to PORTABLEKIT_ROOT")
+diff --git a/host/app_paths.cpp b/host/app_paths.cpp
+index 8c8d1ce..b44d1c1 100644
+--- a/host/app_paths.cpp
++++ b/host/app_paths.cpp
+@@ -90,6 +90,11 @@ std::filesystem::path bundled_font_directory() {
+     return shipped_directory("Resources", "fonts");
+ }
+ 
++std::filesystem::path bundled_patch_directory() {
++    if (!bundled_resource_directory().empty()) return bundled_resource_directory() / "patches";
++    return shipped_directory("Resources", "patches");
++}
++
+ std::vector<std::filesystem::path> bundled_fonts() {
+     std::vector<std::filesystem::path> fonts;
+     const std::filesystem::path directory = bundled_font_directory();
+diff --git a/host/app_paths.hpp b/host/app_paths.hpp
+index 8f224d7..59a8140 100644
+--- a/host/app_paths.hpp
++++ b/host/app_paths.hpp
+@@ -31,4 +31,8 @@ namespace portablekit {
+ // ships its font inside the APK and unpacks it to its own storage first.
+ void set_bundled_resource_directory(std::filesystem::path directory);
+ 
++// Where bundled disc patches live: patches/ next to the executable, or
++// Contents/Resources/patches in a macOS app bundle.
++[[nodiscard]] std::filesystem::path bundled_patch_directory();
++
+ } // namespace portablekit
+diff --git a/host/install/installer.cpp b/host/install/installer.cpp
+index 41bdf27..dabc96d 100644
+--- a/host/install/installer.cpp
++++ b/host/install/installer.cpp
+@@ -3,8 +3,9 @@
+ #include "app_paths.hpp"
+ 
+ #include "install/executable_preparation.hpp"
+-#include "profile.hpp"
+ #include "install/user_data.hpp"
++#include "install/vcdiff.hpp"
++#include "profile.hpp"
+ 
+ #include "kernel/iso_image.hpp"
+ #if defined(PORTABLEKIT_ANDROID_APP)
+@@ -90,7 +91,7 @@ struct Inspection {
+     std::vector<std::uint8_t> eboot_bin;
+ };
+ 
+-Inspection inspect(const std::filesystem::path &path) {
++Inspection inspect(const std::filesystem::path &path, bool allow_derived_variants = false) {
+     const std::string name = display_name(path);
+     std::error_code ec;
+     if (!std::filesystem::is_regular_file(path, ec))
+@@ -151,10 +152,17 @@ Inspection inspect(const std::filesystem::path &path) {
+     const std::string eboot_sha256 = psprecomp::sha256_bytes(result.eboot_bin);
+     const bool plain = result.eboot_bin.size() > 4u && result.eboot_bin[0] == 0x7Fu && result.eboot_bin[1] == 'E' &&
+                        result.eboot_bin[2] == 'L' && result.eboot_bin[3] == 'F';
++    const ProfileVariant *variant = find_variant_by_encrypted(eboot_sha256);
++    if (variant == nullptr && plain) variant = find_variant(eboot_sha256);
++    if (!allow_derived_variants && variant != nullptr && !variant->accept_at_install)
++        throw InstallError("\"" + name + "\" is already modified (" + variant->name + "). " +
++                           std::string(portablekit::game().project_name) + " needs an unmodified disc image of " +
++                           portablekit::game().game_title + " (" + portablekit::game().disc_id_display +
++                           "); the patch is applied automatically during setup.");
+     // The release, an edition of it (ProfileVariant), or a plain executable
+     // the profile agrees to run without knowing it.
+     const bool known = eboot_sha256 == portablekit::game().encrypted_executable_sha256 ||
+-                       portablekit::find_variant_by_encrypted(eboot_sha256) != nullptr ||
++                       (variant != nullptr && (allow_derived_variants || variant->accept_at_install)) ||
+                        (plain && portablekit::is_known_executable(eboot_sha256));
+     if (!known && plain && portablekit::game().run_unknown_executables)
+         std::cerr << "warning: " << name << " holds an edition of " << portablekit::game().game_title
+@@ -203,15 +211,87 @@ bool same_file(const std::filesystem::path &a, const std::filesystem::path &b) {
+     return std::filesystem::exists(b, ec) && std::filesystem::equivalent(a, b, ec);
+ }
+ 
++std::string hash_file_with_progress(const std::filesystem::path &path, std::uint64_t total,
++                                    const std::string &stage, const ProgressFn &progress) {
++    std::ifstream in(path, std::ios::binary);
++    if (!in) throw InstallError("Cannot read \"" + path_to_utf8(path) + "\".");
++    psprecomp::Sha256 hasher;
++    std::vector<std::uint8_t> buffer(4u * kMiB);
++    std::uint64_t done = 0u;
++    progress(stage, 0u, total);
++    while (in) {
++        in.read(reinterpret_cast<char *>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
++        const std::streamsize got = in.gcount();
++        if (got <= 0) break;
++        hasher.update({buffer.data(), static_cast<std::size_t>(got)});
++        done += static_cast<std::uint64_t>(got);
++        progress(stage, done, total);
++    }
++    if (in.bad()) throw InstallError("Reading \"" + path_to_utf8(path) + "\" failed.");
++    return hasher.finish();
++}
++
+ void install_checked(const std::filesystem::path &image, ImageStorage storage, const std::filesystem::path &data_dir,
+-                     const ProgressFn &progress) {
++                     const ProgressFn &progress, const portablekit::DiscPatch *patch) {
++    if (patch != nullptr && storage == ImageStorage::InPlace)
++        throw InstallError("A disc patch cannot be applied in place. Copy the disc image instead.");
++
+     Inspection inspection = inspect(image);
+     std::filesystem::create_directories(data_dir);
+ 
+     const std::filesystem::path copied = data_dir / kCopiedImageFile;
+     const std::filesystem::path copying = data_dir / (std::string(kCopiedImageFile) + ".part");
+-    const bool copy = storage == ImageStorage::Copy && !same_file(image, copied);
+-    if (copy) {
++    const bool copy = patch != nullptr || (storage == ImageStorage::Copy && !same_file(image, copied));
++    if (patch != nullptr) {
++        const std::filesystem::path delta_path = bundled_patch_directory() / patch->patch_file;
++        std::error_code ec;
++        if (!std::filesystem::is_regular_file(delta_path, ec))
++            throw InstallError("Missing patch file \"" + path_to_utf8(delta_path) + "\".");
++
++        const std::uint64_t needed = patch->target_size_bytes != 0u ? patch->target_size_bytes + kFreeSpaceMargin
++                                                                    : space_needed_to_copy(inspection.info);
++        const auto space = available_space(data_dir);
++        if (space && *space < needed)
++            throw InstallError("Not enough free space to patch the disc image: it needs " + megabytes(needed) +
++                               " in \"" + path_to_utf8(data_dir) + "\" and " + megabytes(*space) + " is free.");
++
++        if (patch->source_sha256 != nullptr) {
++            const std::string got = hash_file_with_progress(
++                image, inspection.info.size_bytes, "Verifying the disc image", progress);
++            if (got != patch->source_sha256)
++                throw InstallError("\"" + display_name(image) +
++                                   "\" does not match the unmodified disc image expected by \"" + patch->name + "\".");
++        }
++
++        const std::string patch_stage = std::string("Applying ") + patch->name;
++        const std::uint64_t expected_total =
++            patch->target_size_bytes != 0u ? patch->target_size_bytes : inspection.info.size_bytes;
++        progress(patch_stage, 0u, expected_total);
++        psprecomp::Sha256 out_hasher;
++        try {
++            apply_vcdiff_file(delta_path, image, copying,
++                              [&](std::span<const std::uint8_t> window, std::uint64_t written) {
++                                  out_hasher.update(window);
++                                  progress(patch_stage, written, std::max(expected_total, written));
++                              });
++        } catch (const VcdiffError &e) {
++            std::filesystem::remove(copying, ec);
++            throw InstallError(std::string("Applying the disc patch failed: ") + e.what() + ".");
++        } catch (...) {
++            std::filesystem::remove(copying, ec);
++            throw;
++        }
++        if (patch->target_sha256 != nullptr && out_hasher.finish() != patch->target_sha256) {
++            std::filesystem::remove(copying, ec);
++            throw InstallError("The patched disc image did not match the expected checksum.");
++        }
++        try {
++            inspection = inspect(copying, true);
++        } catch (const InstallError &) {
++            std::filesystem::remove(copying, ec);
++            throw;
++        }
++    } else if (copy) {
+         const std::uint64_t needed = space_needed_to_copy(inspection.info);
+         std::error_code ec;
+         const auto space = available_space(data_dir);
+@@ -267,9 +347,9 @@ void install_checked(const std::filesystem::path &image, ImageStorage storage, c
+ ImageInfo check_image(const std::filesystem::path &path) { return inspect(path).info; }
+ 
+ void install(const std::filesystem::path &image, ImageStorage storage, const std::filesystem::path &data_dir,
+-             const ProgressFn &progress) {
++             const ProgressFn &progress, const portablekit::DiscPatch *patch) {
+     try {
+-        install_checked(image, storage, data_dir, progress);
++        install_checked(image, storage, data_dir, progress, patch);
+     } catch (const InstallError &) {
+         throw;
+     } catch (const InstallCancelled &) {
+@@ -336,6 +416,12 @@ std::filesystem::path copy_image_document(const std::string &uri, const std::fil
+ }
+ #endif
+ 
++std::optional<const portablekit::DiscPatch *> InstallerUi::choose_patch(
++    const std::filesystem::path &, const ImageInfo &, const std::filesystem::path &) {
++    const auto patches = portablekit::game().disc_patches;
++    return patches.empty() ? nullptr : &patches.front();
++}
++
+ void InstallerUi::run_task(const std::string &, const std::function<void()> &work) { work(); }
+ 
+ bool run_installer(InstallerUi &ui, const std::filesystem::path &data_dir) {
+@@ -361,13 +447,25 @@ bool run_installer(InstallerUi &ui, const std::filesystem::path &data_dir) {
+ #endif
+                 ImageInfo info;
+                 ui.run_task("Checking the disc image", [&] { info = check_image(*image); });
+-                const auto storage = ui.choose_storage(*image, info, data_dir);
+-                if (!storage) continue;  // choose another image
++                const portablekit::DiscPatch *patch = nullptr;
++                if (!portablekit::game().disc_patches.empty()) {
++                    const auto chosen_patch = ui.choose_patch(*image, info, data_dir);
++                    if (!chosen_patch) continue;  // choose another image
++                    patch = *chosen_patch;
++                }
++                std::optional<ImageStorage> storage;
++                if (patch != nullptr) {
++                    storage = ImageStorage::Copy;
++                } else {
++                    storage = ui.choose_storage(*image, info, data_dir);
++                    if (!storage) continue;  // choose another image
++                }
+                 ui.run_task("Setting up", [&] {
+                     install(*image, *storage, data_dir,
+                             [&ui](const std::string &stage, std::uint64_t done, std::uint64_t total) {
+                                 ui.progress(stage, done, total);
+-                            });
++                            },
++                            patch);
+                 });
+                 ui.finished(data_dir);
+                 return true;
+diff --git a/host/install/installer.hpp b/host/install/installer.hpp
+index 896f5ef..5d768c1 100644
+--- a/host/install/installer.hpp
++++ b/host/install/installer.hpp
+@@ -15,6 +15,10 @@
+ // The logic here knows nothing about how questions are asked. InstallerUi is
+ // the only thing a front end implements: the port's own setup screens
+ // (host/ui), or SDL message boxes where those cannot be shown.
++namespace portablekit {
++struct DiscPatch;
++}
++
+ namespace portablekit::install {
+ 
+ // A problem the player can act on; what() is written for them.
+@@ -53,12 +57,12 @@ using ProgressFn = std::function<void(const std::string &stage, std::uint64_t do
+ // the last byte.
+ [[nodiscard]] std::uint64_t space_needed_to_copy(const ImageInfo &info);
+ 
+-// Checks the image, stores it according to storage and prepares the
+-// executable in data_dir. Nothing in data_dir changes until the image has
+-// passed its checks; files are written under temporary names and renamed at
+-// the end. Throws InstallError.
++// Checks the image, stores it according to storage (or applies `patch` into a
++// copy in data_dir) and prepares the executable in data_dir. Nothing in
++// data_dir changes until the image has passed its checks; files are written
++// under temporary names and renamed at the end. Throws InstallError.
+ void install(const std::filesystem::path &image, ImageStorage storage, const std::filesystem::path &data_dir,
+-             const ProgressFn &progress);
++             const ProgressFn &progress, const portablekit::DiscPatch *patch = nullptr);
+ 
+ #if defined(PORTABLEKIT_ANDROID_APP)
+ // Android: whether an image the player chose is a content:// document (from
+@@ -82,6 +86,11 @@ public:
+     // Copy the image or use it in place. Empty: cancelled.
+     virtual std::optional<ImageStorage> choose_storage(const std::filesystem::path &image, const ImageInfo &info,
+                                                        const std::filesystem::path &data_dir) = 0;
++    // Choose a bundled disc patch to apply, or nullptr for the unpatched disc.
++    // Empty: cancelled.
++    virtual std::optional<const portablekit::DiscPatch *> choose_patch(const std::filesystem::path &image,
++                                                                       const ImageInfo &info,
++                                                                       const std::filesystem::path &data_dir);
+     // Runs work that may take a while: checking an image, installing. The
+     // default runs it right here. A front end with a window runs it on
+     // another thread and keeps drawing; progress() is then called from that
+diff --git a/host/install/installer_dialogs.cpp b/host/install/installer_dialogs.cpp
+index 7d53cb0..a312831 100644
+--- a/host/install/installer_dialogs.cpp
++++ b/host/install/installer_dialogs.cpp
+@@ -162,6 +162,26 @@ public:
+         }
+     }
+ 
++    std::optional<const portablekit::DiscPatch *> choose_patch(
++        const std::filesystem::path &, const ImageInfo &, const std::filesystem::path &) override {
++        const auto patches = portablekit::game().disc_patches;
++        std::vector<Button> buttons;
++        for (std::size_t i = 0; i < patches.size(); ++i) {
++            buttons.push_back({static_cast<int>(i + 1u), patches[i].name,
++                               i == 0u ? SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT : SDL_MessageBoxButtonFlags{0}});
++        }
++        const int unpatched_id = static_cast<int>(patches.size() + 1u);
++        buttons.push_back({unpatched_id, "Original (unpatched)", SDL_MessageBoxButtonFlags{0}});
++        buttons.push_back({0, "Cancel", SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT});
++        const std::string text = "The image is " + std::string(portablekit::game().game_title) + " (" +
++                                 portablekit::game().disc_id_display +
++                                 ") and passed its checks.\n\nChoose which version to install:";
++        const int pressed = ask(SDL_MESSAGEBOX_INFORMATION, kTitle, text, buttons);
++        if (pressed >= 1 && static_cast<std::size_t>(pressed) <= patches.size()) return &patches[pressed - 1];
++        if (pressed == unpatched_id) return nullptr;
++        return std::nullopt;
++    }
++
+     void progress(const std::string &stage, std::uint64_t done, std::uint64_t total) override {
+         print_progress(stage, done, total);
+         // Keep the system from treating the process as hung while it copies.
+diff --git a/host/install/vcdiff.cpp b/host/install/vcdiff.cpp
+new file mode 100644
+index 0000000..9ab6674
+--- /dev/null
++++ b/host/install/vcdiff.cpp
+@@ -0,0 +1,324 @@
++#include "install/vcdiff.hpp"
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <fstream>
++#include <vector>
++
++namespace portablekit::install {
++namespace {
++
++constexpr std::uint8_t kVcdSource = 0x01u;
++constexpr std::uint8_t kVcdTarget = 0x02u;
++constexpr std::uint8_t kVcdAdler32 = 0x04u;
++
++constexpr std::uint8_t kVcdDecompress = 0x01u;
++constexpr std::uint8_t kVcdCodetable = 0x02u;
++constexpr std::uint8_t kVcdAppHeader = 0x04u;
++
++constexpr std::size_t kNearSize = 4u;
++constexpr std::size_t kSameSize = 3u;
++
++enum class Op : std::uint8_t { Noop, Add, Run, Copy };
++
++struct Inst {
++    Op op = Op::Noop;
++    std::uint8_t size = 0u;
++    std::uint8_t mode = 0u;
++};
++
++using InstPair = std::array<Inst, 2>;
++using CodeTable = std::array<InstPair, 256>;
++
++constexpr CodeTable build_code_table() {
++    CodeTable t{};
++    std::size_t idx = 0u;
++    t[idx++] = {{{Op::Run, 0u, 0u}, {Op::Noop, 0u, 0u}}};
++    for (std::uint8_t s = 0u; s < 18u; ++s) {
++        t[idx++] = {{{Op::Add, s, 0u}, {Op::Noop, 0u, 0u}}};
++    }
++    for (std::uint8_t mode = 0u; mode < 9u; ++mode) {
++        t[idx++] = {{{Op::Copy, 0u, mode}, {Op::Noop, 0u, 0u}}};
++        for (std::uint8_t s = 4u; s <= 18u; ++s) {
++            t[idx++] = {{{Op::Copy, s, mode}, {Op::Noop, 0u, 0u}}};
++        }
++    }
++    for (std::uint8_t mode = 0u; mode < 6u; ++mode) {
++        for (std::uint8_t add = 1u; add <= 4u; ++add) {
++            for (std::uint8_t cp = 4u; cp <= 6u; ++cp) {
++                t[idx++] = {{{Op::Add, add, 0u}, {Op::Copy, cp, mode}}};
++            }
++        }
++    }
++    for (std::uint8_t mode = 6u; mode < 9u; ++mode) {
++        for (std::uint8_t add = 1u; add <= 4u; ++add) {
++            t[idx++] = {{{Op::Add, add, 0u}, {Op::Copy, 4u, mode}}};
++        }
++    }
++    for (std::uint8_t mode = 0u; mode < 9u; ++mode) {
++        t[idx++] = {{{Op::Copy, 4u, mode}, {Op::Add, 1u, 0u}}};
++    }
++    return t;
++}
++
++constexpr CodeTable kCodeTable = build_code_table();
++
++std::uint32_t adler32(std::span<const std::uint8_t> data) {
++    constexpr std::uint32_t kMod = 65521u;
++    std::uint32_t s1 = 1u;
++    std::uint32_t s2 = 0u;
++    std::size_t pos = 0u;
++    while (pos < data.size()) {
++        const std::size_t chunk = std::min<std::size_t>(5552u, data.size() - pos);
++        for (std::size_t i = 0u; i < chunk; ++i) {
++            s1 += data[pos + i];
++            s2 += s1;
++        }
++        s1 %= kMod;
++        s2 %= kMod;
++        pos += chunk;
++    }
++    return (s2 << 16u) | s1;
++}
++
++void read_exact(std::istream &in, std::uint8_t *dst, std::size_t count, const char *what) {
++    if (count == 0u) return;
++    in.read(reinterpret_cast<char *>(dst), static_cast<std::streamsize>(count));
++    if (static_cast<std::size_t>(in.gcount()) != count) {
++        throw VcdiffError(std::string("truncated ") + what);
++    }
++}
++
++std::uint64_t read_varint_stream(std::istream &in) {
++    std::uint64_t v = 0u;
++    for (int i = 0; i < 9; ++i) {
++        const int ch = in.get();
++        if (ch == std::istream::traits_type::eof()) throw VcdiffError("truncated varint");
++        const auto b = static_cast<std::uint8_t>(ch);
++        v = (v << 7u) | (b & 0x7Fu);
++        if ((b & 0x80u) == 0u) return v;
++    }
++    throw VcdiffError("varint too long");
++}
++
++std::uint64_t read_varint_span(std::span<const std::uint8_t> buf, std::size_t &pos) {
++    std::uint64_t v = 0u;
++    for (int i = 0; i < 9; ++i) {
++        if (pos >= buf.size()) throw VcdiffError("truncated varint in section");
++        const std::uint8_t b = buf[pos++];
++        v = (v << 7u) | (b & 0x7Fu);
++        if ((b & 0x80u) == 0u) return v;
++    }
++    throw VcdiffError("varint too long");
++}
++
++void copy_bytes(std::vector<std::uint8_t> &target, std::span<const std::uint8_t> seg, std::uint64_t addr,
++                std::size_t size) {
++    const std::size_t slen = seg.size();
++    if (addr < slen) {
++        const std::size_t take = std::min<std::size_t>(size, slen - static_cast<std::size_t>(addr));
++        target.insert(target.end(), seg.begin() + static_cast<std::ptrdiff_t>(addr),
++                      seg.begin() + static_cast<std::ptrdiff_t>(addr + take));
++        addr += take;
++        size -= take;
++    }
++    if (size > 0u) {
++        const std::size_t start = static_cast<std::size_t>(addr - slen);
++        const std::size_t avail = target.size() - start;
++        if (avail == 0u) throw VcdiffError("COPY from an empty target region");
++        if (size <= avail) {
++            target.insert(target.end(), target.begin() + static_cast<std::ptrdiff_t>(start),
++                          target.begin() + static_cast<std::ptrdiff_t>(start + size));
++        } else {
++            const std::size_t old_size = target.size();
++            target.resize(old_size + size);
++            for (std::size_t i = 0u; i < size; ++i) {
++                target[old_size + i] = target[start + (i % avail)];
++            }
++        }
++    }
++}
++
++void decode_window(std::span<const std::uint8_t> seg, std::size_t target_len,
++                   std::span<const std::uint8_t> data, std::span<const std::uint8_t> inst,
++                   std::span<const std::uint8_t> addr, std::vector<std::uint8_t> &target) {
++    target.clear();
++    target.reserve(target_len);
++    const std::uint64_t slen = seg.size();
++    std::array<std::uint64_t, kNearSize> near{};
++    std::array<std::uint64_t, kSameSize * 256u> same{};
++    std::size_t nxt = 0u;
++    std::size_t dpos = 0u;
++    std::size_t apos = 0u;
++    std::size_t ipos = 0u;
++
++    while (ipos < inst.size()) {
++        const InstPair &pair = kCodeTable[inst[ipos++]];
++        for (const Inst &entry : pair) {
++            if (entry.op == Op::Noop) continue;
++            std::size_t size = entry.size;
++            if (size == 0u) {
++                size = static_cast<std::size_t>(read_varint_span(inst, ipos));
++            }
++            if (entry.op == Op::Add) {
++                if (dpos + size > data.size()) throw VcdiffError("ADD runs past data section");
++                target.insert(target.end(), data.begin() + static_cast<std::ptrdiff_t>(dpos),
++                              data.begin() + static_cast<std::ptrdiff_t>(dpos + size));
++                dpos += size;
++            } else if (entry.op == Op::Run) {
++                if (dpos >= data.size()) throw VcdiffError("RUN runs past data section");
++                target.insert(target.end(), size, data[dpos++]);
++            } else {
++                const std::uint64_t here = slen + target.size();
++                std::uint64_t a = 0u;
++                if (entry.mode == 0u) {
++                    a = read_varint_span(addr, apos);
++                } else if (entry.mode == 1u) {
++                    const std::uint64_t v = read_varint_span(addr, apos);
++                    if (v > here) throw VcdiffError("COPY HERE address underflow");
++                    a = here - v;
++                } else if (entry.mode < 2u + kNearSize) {
++                    const std::uint64_t v = read_varint_span(addr, apos);
++                    a = near[entry.mode - 2u] + v;
++                } else {
++                    if (apos >= addr.size()) throw VcdiffError("address section exhausted");
++                    a = same[static_cast<std::size_t>(entry.mode - 2u - kNearSize) * 256u + addr[apos++]];
++                }
++                if (a >= here) throw VcdiffError("COPY address out of range");
++                near[nxt] = a;
++                nxt = (nxt + 1u) % kNearSize;
++                same[static_cast<std::size_t>(a % (kSameSize * 256u))] = a;
++                copy_bytes(target, seg, a, size);
++            }
++        }
++    }
++    if (ipos != inst.size() || dpos != data.size() || apos != addr.size()) {
++        throw VcdiffError("window sections not fully consumed");
++    }
++    if (target.size() != target_len) {
++        throw VcdiffError("window length mismatch");
++    }
++}
++
++} // namespace
++
++std::uint64_t apply_vcdiff_stream(
++    std::istream &delta, std::istream *source, std::iostream &out,
++    const std::function<void(std::span<const std::uint8_t> window, std::uint64_t total_written)> &on_window) {
++    std::array<std::uint8_t, 4> head{};
++    read_exact(delta, head.data(), head.size(), "header");
++    if (head[0] != 0xD6u || head[1] != 0xC3u || head[2] != 0xC4u || head[3] != 0x00u) {
++        throw VcdiffError("not a VCDIFF file (magic d6 c3 c4 00 expected)");
++    }
++    std::uint8_t hind = 0u;
++    read_exact(delta, &hind, 1u, "header");
++    if ((hind & kVcdDecompress) != 0u) throw VcdiffError("secondary compression is not supported");
++    if ((hind & kVcdCodetable) != 0u) throw VcdiffError("custom code tables are not supported");
++    if ((hind & kVcdAppHeader) != 0u) {
++        const auto app_len = static_cast<std::size_t>(read_varint_stream(delta));
++        std::vector<std::uint8_t> skip(app_len);
++        read_exact(delta, skip.data(), app_len, "application header");
++    }
++
++    std::uint64_t written = 0u;
++    std::uint64_t index = 0u;
++    std::vector<std::uint8_t> seg;
++    std::vector<std::uint8_t> body;
++    std::vector<std::uint8_t> target;
++
++    for (;;) {
++        const int wb = delta.get();
++        if (wb == std::istream::traits_type::eof()) break;
++        const auto win = static_cast<std::uint8_t>(wb);
++        if ((win & ~(kVcdSource | kVcdTarget | kVcdAdler32)) != 0u) {
++            throw VcdiffError("unknown Win_Indicator");
++        }
++        seg.clear();
++        if ((win & (kVcdSource | kVcdTarget)) != 0u) {
++            if ((win & kVcdSource) != 0u && (win & kVcdTarget) != 0u) {
++                throw VcdiffError("window is both SOURCE and TARGET");
++            }
++            const std::uint64_t slen = read_varint_stream(delta);
++            const std::uint64_t spos = read_varint_stream(delta);
++            seg.resize(static_cast<std::size_t>(slen));
++            if ((win & kVcdSource) != 0u) {
++                if (source == nullptr) throw VcdiffError("delta needs a source file");
++                source->clear();
++                source->seekg(static_cast<std::streamoff>(spos));
++                if (!*source) throw VcdiffError("cannot seek source segment");
++                read_exact(*source, seg.data(), seg.size(), "source segment");
++            } else {
++                if (spos + slen > written) throw VcdiffError("TARGET segment beyond written output");
++                out.clear();
++                out.seekg(static_cast<std::streamoff>(spos));
++                if (!out) throw VcdiffError("cannot seek target segment");
++                read_exact(out, seg.data(), seg.size(), "target segment");
++            }
++        }
++        const auto dlen = static_cast<std::size_t>(read_varint_stream(delta));
++        body.resize(dlen);
++        read_exact(delta, body.data(), dlen, "window");
++
++        std::size_t pos = 0u;
++        const auto tlen = static_cast<std::size_t>(read_varint_span(body, pos));
++        if (pos >= body.size()) throw VcdiffError("truncated Delta_Indicator");
++        if (body[pos++] != 0u) throw VcdiffError("compressed delta sections are not supported");
++        const auto n_data = static_cast<std::size_t>(read_varint_span(body, pos));
++        const auto n_inst = static_cast<std::size_t>(read_varint_span(body, pos));
++        const auto n_addr = static_cast<std::size_t>(read_varint_span(body, pos));
++
++        bool has_adler = false;
++        std::uint32_t want_adler = 0u;
++        if ((win & kVcdAdler32) != 0u) {
++            if (pos + 4u > body.size()) throw VcdiffError("truncated checksum");
++            has_adler = true;
++            want_adler = (static_cast<std::uint32_t>(body[pos]) << 24u) |
++                         (static_cast<std::uint32_t>(body[pos + 1u]) << 16u) |
++                         (static_cast<std::uint32_t>(body[pos + 2u]) << 8u) |
++                         static_cast<std::uint32_t>(body[pos + 3u]);
++            pos += 4u;
++        }
++        if (pos + n_data + n_inst + n_addr != body.size()) {
++            throw VcdiffError("window section sizes do not match window length");
++        }
++        const std::span<const std::uint8_t> data(body.data() + pos, n_data);
++        pos += n_data;
++        const std::span<const std::uint8_t> inst(body.data() + pos, n_inst);
++        pos += n_inst;
++        const std::span<const std::uint8_t> addr(body.data() + pos, n_addr);
++
++        decode_window(seg, tlen, data, inst, addr, target);
++        if (has_adler && adler32(target) != want_adler) {
++            throw VcdiffError("window " + std::to_string(index) + ": Adler-32 mismatch");
++        }
++        out.clear();
++        out.seekp(static_cast<std::streamoff>(written));
++        out.write(reinterpret_cast<const char *>(target.data()), static_cast<std::streamsize>(target.size()));
++        if (!out) throw VcdiffError("failed to write patched output");
++        written += target.size();
++        ++index;
++        if (on_window) on_window(target, written);
++    }
++    return written;
++}
++
++std::uint64_t apply_vcdiff_file(
++    const std::filesystem::path &delta_path, const std::filesystem::path &source_path,
++    const std::filesystem::path &out_path,
++    const std::function<void(std::span<const std::uint8_t> window, std::uint64_t total_written)> &on_window) {
++    std::ifstream delta(delta_path, std::ios::binary);
++    if (!delta) throw VcdiffError("cannot open patch file: " + delta_path.string());
++    std::ifstream source(source_path, std::ios::binary);
++    if (!source) throw VcdiffError("cannot open source file: " + source_path.string());
++    std::fstream out(out_path, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
++    if (!out) throw VcdiffError("cannot open output file: " + out_path.string());
++    const std::uint64_t written = apply_vcdiff_stream(delta, &source, out, on_window);
++    out.flush();
++    if (!out) throw VcdiffError("failed to flush patched output");
++    return written;
++}
++
++} // namespace portablekit::install
+diff --git a/host/install/vcdiff.hpp b/host/install/vcdiff.hpp
+new file mode 100644
+index 0000000..33f15ec
+--- /dev/null
++++ b/host/install/vcdiff.hpp
+@@ -0,0 +1,31 @@
++#pragma once
++
++#include <cstdint>
++#include <filesystem>
++#include <functional>
++#include <istream>
++#include <iostream>
++#include <span>
++#include <stdexcept>
++#include <string>
++
++namespace portablekit::install {
++
++class VcdiffError final : public std::runtime_error {
++public:
++    explicit VcdiffError(const std::string &message) : std::runtime_error(message) {}
++};
++
++// Applies a VCDIFF (RFC 3284) delta stream against `source` (may be null when
++// no window uses VCD_SOURCE) into `out` (must be readable and seekable when
++// VCD_TARGET is used). Returns the total bytes written.
++std::uint64_t apply_vcdiff_stream(
++    std::istream &delta, std::istream *source, std::iostream &out,
++    const std::function<void(std::span<const std::uint8_t> window, std::uint64_t total_written)> &on_window = {});
++
++std::uint64_t apply_vcdiff_file(
++    const std::filesystem::path &delta_path, const std::filesystem::path &source_path,
++    const std::filesystem::path &out_path,
++    const std::function<void(std::span<const std::uint8_t> window, std::uint64_t total_written)> &on_window = {});
++
++} // namespace portablekit::install
+diff --git a/host/main.cpp b/host/main.cpp
+index 3f94eee..f85fb41 100644
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -108,17 +108,23 @@ std::uint64_t configured_max_dispatches() {
+ 
+ std::string usage() {
+     const std::string app = portablekit::game().app_name;
+-    return "usage: " + app + " [game_dir]\n"
+-           "       " + app + " --install [image.iso [--in-place]]\n"
+-           "       " + app + " --adhoc-server [port]\n"
+-           "       " + app + " --version\n"
+-           "  game_dir        play from a directory holding EBOOT.ELF, disc.iso and ms0/\n"
+-           "  --install       run the setup again on screen, then play\n"
+-           "  --install image set up from image.iso without the setup screens, then exit\n"
+-           "  --in-place      use the image where it is instead of copying it\n"
+-           "  --adhoc-server  run only the ad hoc server that Network > Host a session\n"
+-           "                  starts, on TCP port (default 27312) and the next one up,\n"
+-           "                  announced on the local network, until Ctrl+C\n";
++    std::string text = "usage: " + app + " [game_dir]\n"
++                       "       " + app + " --install [image.iso [--in-place]";
++    if (!portablekit::game().disc_patches.empty()) text += " [--patch <key|none>]";
++    text += "]\n"
++            "       " + app + " --adhoc-server [port]\n"
++            "       " + app + " --version\n"
++            "  game_dir        play from a directory holding EBOOT.ELF, disc.iso and ms0/\n"
++            "  --install       run the setup again on screen, then play\n"
++            "  --install image set up from image.iso without the setup screens, then exit\n"
++            "  --in-place      use the image where it is instead of copying it\n";
++    if (!portablekit::game().disc_patches.empty())
++        text += "  --patch         apply a bundled disc patch (default: " +
++                std::string(portablekit::game().disc_patches.front().key) + ", or none)\n";
++    text += "  --adhoc-server  run only the ad hoc server that Network > Host a session\n"
++            "                  starts, on TCP port (default 27312) and the next one up,\n"
++            "                  announced on the local network, until Ctrl+C\n";
++    return text;
+ }
+ 
+ struct Options {
+@@ -126,6 +132,7 @@ struct Options {
+     bool install = false;
+     std::optional<std::filesystem::path> install_image;
+     bool in_place = false;
++    std::optional<std::string> patch;
+ };
+ 
+ class UsageError final : public std::runtime_error {
+@@ -140,12 +147,16 @@ Options parse_options(int argc, char **argv) {
+         if (arg == "--help" || arg == "-h") throw UsageError("");
+         if (arg == "--install") options.install = true;
+         else if (arg == "--in-place") options.in_place = true;
+-        else if (!arg.empty() && arg[0] == '-') throw UsageError("unknown option " + arg);
++        else if (arg == "--patch") {
++            if (i + 1 >= argc) throw UsageError("--patch needs a value");
++            options.patch = argv[++i];
++        } else if (!arg.empty() && arg[0] == '-') throw UsageError("unknown option " + arg);
+         else if (options.install && !options.install_image) options.install_image = portablekit::install::path_from_utf8(arg);
+         else if (!options.install && !options.game_dir) options.game_dir = std::filesystem::path(arg);
+         else throw UsageError("unexpected argument " + arg);
+     }
+     if (options.in_place && !options.install_image) throw UsageError("--in-place needs --install image.iso");
++    if (options.patch && !options.install_image) throw UsageError("--patch needs --install image.iso");
+     if (options.install && options.game_dir) throw UsageError("--install does not take a game_dir");
+     return options;
+ }
+@@ -260,11 +271,36 @@ std::optional<GameFiles> locate_game(const Options &options) {
+ 
+ int install_from_command_line(const Options &options) {
+     namespace install = portablekit::install;
++    const portablekit::DiscPatch *patch = nullptr;
++    const auto patches = portablekit::game().disc_patches;
++    if (options.patch) {
++        if (*options.patch != "none") {
++            for (const portablekit::DiscPatch &candidate : patches) {
++                if (*options.patch == candidate.key) {
++                    patch = &candidate;
++                    break;
++                }
++            }
++            if (patch == nullptr) {
++                std::cerr << portablekit::game().app_name << ": unknown patch \"" << *options.patch << "\"";
++                if (!patches.empty()) {
++                    std::cerr << " (expected one of: ";
++                    for (std::size_t i = 0; i < patches.size(); ++i)
++                        std::cerr << (i == 0u ? "" : ", ") << patches[i].key;
++                    std::cerr << ", none)";
++                }
++                std::cerr << "\n";
++                return 2;
++            }
++        }
++    } else if (!patches.empty()) {
++        patch = &patches.front();
++    }
+     const std::filesystem::path data_dir = install::user_data_directory();
+     try {
+         install::install(*options.install_image,
+                          options.in_place ? install::ImageStorage::InPlace : install::ImageStorage::Copy, data_dir,
+-                         install::print_progress);
++                         install::print_progress, patch);
+     } catch (const install::InstallError &e) {
+         std::cerr << "Setup failed: " << e.what() << "\n";
+         return 1;
+diff --git a/host/profile.hpp b/host/profile.hpp
+index f9570f5..85975f7 100644
+--- a/host/profile.hpp
++++ b/host/profile.hpp
+@@ -158,6 +158,21 @@ struct ProfileVariant {
+     // under the interpreter. Needs the executable to be laid out like the
+     // profile's own (same load base and size); the interpreter has to be on.
+     bool shares_main_corpus = false;
++    // False: the installer refuses an image holding this edition and asks for
++    // the unmodified disc instead (for a patch the installer applies itself).
++    bool accept_at_install = true;
++};
++
++// A VCDIFF (xdelta3) patch bundled with the port that the installer can apply
++// to the unmodified disc image during setup.
++struct DiscPatch {
++    const char *key;                    // CLI and identifier, e.g. "sub"
++    const char *name;                   // shown in setup, e.g. "English (Japanese voices)"
++    const char *description = nullptr;  // optional extra note shown under the choice
++    const char *patch_file;             // relative to bundled_patch_directory()
++    const char *source_sha256 = nullptr;
++    const char *target_sha256 = nullptr;
++    std::uint64_t target_size_bytes = 0u;
+ };
+ 
+ struct GameProfile {
+@@ -198,6 +213,8 @@ struct GameProfile {
+     // Other editions of the same disc (see ProfileVariant). Empty: only the
+     // executable above is known.
+     std::span<const ProfileVariant> variants = {};
++    // Optional VCDIFF patches the installer can apply to the unmodified disc.
++    std::span<const DiscPatch> disc_patches = {};
+     // An unencrypted executable that is none of the known ones (a patch in a
+     // version nobody listed yet): true installs and runs it under the
+     // interpreter, with a warning; false refuses it at setup.
+diff --git a/host/ui/setup_screens.cpp b/host/ui/setup_screens.cpp
+index c672624..da8695f 100644
+--- a/host/ui/setup_screens.cpp
++++ b/host/ui/setup_screens.cpp
+@@ -65,6 +65,8 @@ public:
+     std::optional<fs::path> choose_image() override;
+     std::optional<install::ImageStorage> choose_storage(const fs::path &image, const install::ImageInfo &info,
+                                                         const fs::path &data_dir) override;
++    std::optional<const portablekit::DiscPatch *> choose_patch(const fs::path &image, const install::ImageInfo &info,
++                                                               const fs::path &data_dir) override;
+     void run_task(const std::string &title, const std::function<void()> &work) override;
+     void progress(const std::string &stage, std::uint64_t done, std::uint64_t total) override;
+     bool offer_retry(const std::string &message) override;
+@@ -249,6 +251,47 @@ std::optional<install::ImageStorage> SetupScreens::choose_storage([[maybe_unused
+     return choice;
+ }
+ 
++std::optional<const portablekit::DiscPatch *> SetupScreens::choose_patch(
++    const fs::path &, const install::ImageInfo &, const fs::path &) {
++    Layer &layer = Layer::get();
++    const auto patches = portablekit::game().disc_patches;
++    std::optional<const portablekit::DiscPatch *> choice;
++    bool first = true;
++    layer.run(
++        [&] {
++            if (layer.take_back()) return false;
++            const ImGuiKey cancel = layer.confirm_south() ? ImGuiKey_GamepadFaceRight : ImGuiKey_GamepadFaceDown;
++            if (ImGui::IsKeyPressed(cancel, false)) return false;
++            begin_panel("##patch", "Disc image verified", kSubtitle, false);
++            begin_content();
++            paragraph(std::string(portablekit::game().game_title) + " (" + portablekit::game().disc_id_display +
++                          ") verified.",
++                      colors::kGood);
++            ImGui::Dummy({0.0f, font() * 0.4f});
++            paragraph("Choose which version to install:", colors::kTextDim);
++            ImGui::Dummy({0.0f, font() * 0.3f});
++            for (std::size_t i = 0; i < patches.size(); ++i) {
++                const portablekit::DiscPatch &patch = patches[i];
++                if (first && i == 0u) focus_next_row();
++                if (button_row(patch.name)) choice = &patch;
++                if (patch.description != nullptr && *patch.description != '\0') {
++                    ImGui::Indent(std::round(16.0f * layer.scale()));
++                    paragraph(patch.description, colors::kTextDim);
++                    ImGui::Unindent(std::round(16.0f * layer.scale()));
++                }
++                ImGui::Dummy({0.0f, font() * 0.25f});
++            }
++            if (button_row("Original (unpatched)")) choice = nullptr;
++            first = false;
++            begin_footer();
++            hints({{Control::Confirm, "Continue"}, {Control::Back, "Choose another file"}});
++            end_panel();
++            return !choice;
++        },
++        false);
++    return choice;
++}
++
+ void SetupScreens::run_task(const std::string &title, const std::function<void()> &work) {
+     Layer &layer = Layer::get();
+     {
+diff --git a/include/psprecomp/sha256.hpp b/include/psprecomp/sha256.hpp
+index 2527106..2a42573 100644
+--- a/include/psprecomp/sha256.hpp
++++ b/include/psprecomp/sha256.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <array>
++#include <cstddef>
+ #include <cstdint>
+ #include <filesystem>
+ #include <span>
+@@ -7,6 +9,19 @@
+ 
+ namespace psprecomp {
+ 
++class Sha256 {
++public:
++    Sha256();
++    void update(std::span<const std::uint8_t> bytes);
++    [[nodiscard]] std::string finish();
++
++private:
++    std::array<std::uint32_t, 8> state_;
++    std::array<std::uint8_t, 64> buffer_{};
++    std::size_t buffered_ = 0u;
++    std::uint64_t total_bytes_ = 0u;
++};
++
+ [[nodiscard]] std::string sha256_bytes(std::span<const std::uint8_t> bytes);
+ [[nodiscard]] std::string sha256_file(const std::filesystem::path &path);
+ 
+diff --git a/src/sha256.cpp b/src/sha256.cpp
+index 74fad87..7ca200b 100644
+--- a/src/sha256.cpp
++++ b/src/sha256.cpp
+@@ -1,8 +1,10 @@
+ #include "psprecomp/sha256.hpp"
+ #include "psprecomp/common.hpp"
+ 
++#include <algorithm>
+ #include <array>
+ #include <cstdint>
++#include <cstring>
+ #include <fstream>
+ #include <iomanip>
+ #include <sstream>
+@@ -29,17 +31,71 @@ void transform(std::array<std::uint32_t,8> &h, const std::uint8_t *block) {
+     h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;
+ }
+ }
++
++Sha256::Sha256()
++    : state_{0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
++             0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u} {}
++
++void Sha256::update(std::span<const std::uint8_t> bytes) {
++    std::size_t offset = 0u;
++    total_bytes_ += bytes.size();
++    if (buffered_ > 0u) {
++        const std::size_t take = std::min(bytes.size(), buffer_.size() - buffered_);
++        std::memcpy(buffer_.data() + buffered_, bytes.data(), take);
++        buffered_ += take;
++        offset += take;
++        if (buffered_ == buffer_.size()) {
++            transform(state_, buffer_.data());
++            buffered_ = 0u;
++        }
++    }
++    while (offset + buffer_.size() <= bytes.size()) {
++        transform(state_, bytes.data() + offset);
++        offset += buffer_.size();
++    }
++    if (offset < bytes.size()) {
++        const std::size_t rest = bytes.size() - offset;
++        std::memcpy(buffer_.data(), bytes.data() + offset, rest);
++        buffered_ = rest;
++    }
++}
++
++std::string Sha256::finish() {
++    const std::uint64_t bits = total_bytes_ * 8u;
++    buffer_[buffered_++] = 0x80u;
++    if (buffered_ > 56u) {
++        std::fill(buffer_.begin() + static_cast<std::ptrdiff_t>(buffered_), buffer_.end(), 0u);
++        transform(state_, buffer_.data());
++        buffered_ = 0u;
++    }
++    std::fill(buffer_.begin() + static_cast<std::ptrdiff_t>(buffered_), buffer_.begin() + 56, 0u);
++    for (int i = 0; i < 8; ++i)
++        buffer_[56u + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>((bits >> ((7 - i) * 8)) & 0xFFu);
++    transform(state_, buffer_.data());
++    std::ostringstream out;
++    out << std::hex << std::setfill('0');
++    for (auto v : state_) out << std::setw(8) << v;
++    return out.str();
++}
++
+ std::string sha256_bytes(std::span<const std::uint8_t> bytes) {
+-    std::vector<std::uint8_t> data(bytes.begin(), bytes.end());
+-    const std::uint64_t bits=static_cast<std::uint64_t>(data.size())*8u; data.push_back(0x80u); while((data.size()%64u)!=56u) data.push_back(0u);
+-    for(int i=7;i>=0;--i) data.push_back(static_cast<std::uint8_t>((bits>>(i*8))&0xFFu));
+-    std::array<std::uint32_t,8> h{0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
+-    for(std::size_t i=0;i<data.size();i+=64u) transform(h,data.data()+i);
+-    std::ostringstream out; out<<std::hex<<std::setfill('0'); for(auto v:h) out<<std::setw(8)<<v; return out.str();
++    Sha256 hasher;
++    hasher.update(bytes);
++    return hasher.finish();
+ }
++
+ std::string sha256_file(const std::filesystem::path &path) {
+-    std::ifstream in(path, std::ios::binary); if(!in) throw Error("Cannot open file for SHA-256: "+path.string());
+-    const std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)), {});
+-    return sha256_bytes(data);
++    std::ifstream in(path, std::ios::binary);
++    if (!in) throw Error("Cannot open file for SHA-256: " + path.string());
++    Sha256 hasher;
++    std::vector<std::uint8_t> chunk(4u << 20);
++    while (in) {
++        in.read(reinterpret_cast<char *>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
++        const std::streamsize got = in.gcount();
++        if (got <= 0) break;
++        hasher.update({chunk.data(), static_cast<std::size_t>(got)});
++    }
++    if (in.bad()) throw Error("Cannot read file for SHA-256: " + path.string());
++    return hasher.finish();
+ }
+ } // namespace psprecomp
+diff --git a/tests/vcdiff_tests.cpp b/tests/vcdiff_tests.cpp
+new file mode 100644
+index 0000000..3a8116f
+--- /dev/null
++++ b/tests/vcdiff_tests.cpp
+@@ -0,0 +1,192 @@
++#include "install/vcdiff.hpp"
++#include "psprecomp/sha256.hpp"
++
++#include <cstdint>
++#include <iostream>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace {
++
++using portablekit::install::VcdiffError;
++using portablekit::install::apply_vcdiff_stream;
++
++void append_varint(std::vector<std::uint8_t> &out, std::uint64_t n) {
++    std::vector<std::uint8_t> tmp;
++    tmp.push_back(static_cast<std::uint8_t>(n & 0x7Fu));
++    n >>= 7u;
++    while (n != 0u) {
++        tmp.push_back(static_cast<std::uint8_t>(0x80u | (n & 0x7Fu)));
++        n >>= 7u;
++    }
++    for (auto it = tmp.rbegin(); it != tmp.rend(); ++it) out.push_back(*it);
++}
++
++std::uint32_t calc_adler32(const std::vector<std::uint8_t> &data) {
++    std::uint32_t s1 = 1u;
++    std::uint32_t s2 = 0u;
++    for (std::uint8_t b : data) {
++        s1 = (s1 + b) % 65521u;
++        s2 = (s2 + s1) % 65521u;
++    }
++    return (s2 << 16u) | s1;
++}
++
++std::vector<std::uint8_t> make_window(const std::vector<std::uint8_t> &target, const std::vector<std::uint8_t> &data,
++                                      const std::vector<std::uint8_t> &inst, const std::vector<std::uint8_t> &addr,
++                                      bool use_source = false, std::uint64_t src_pos = 0u, std::uint64_t src_len = 0u,
++                                      bool use_target = false, std::uint64_t tgt_pos = 0u, std::uint64_t tgt_len = 0u,
++                                      bool adler = true, std::uint32_t adler_override = 0u,
++                                      bool override_adler = false) {
++    std::vector<std::uint8_t> out;
++    std::uint8_t win = 0u;
++    std::vector<std::uint8_t> pre;
++    if (use_source) {
++        win |= 0x01u;
++        append_varint(pre, src_len);
++        append_varint(pre, src_pos);
++    }
++    if (use_target) {
++        win |= 0x02u;
++        append_varint(pre, tgt_len);
++        append_varint(pre, tgt_pos);
++    }
++    std::vector<std::uint8_t> body;
++    append_varint(body, target.size());
++    body.push_back(0x00u);
++    append_varint(body, data.size());
++    append_varint(body, inst.size());
++    append_varint(body, addr.size());
++    if (adler) {
++        win |= 0x04u;
++        const std::uint32_t v = override_adler ? adler_override : calc_adler32(target);
++        body.push_back(static_cast<std::uint8_t>((v >> 24u) & 0xFFu));
++        body.push_back(static_cast<std::uint8_t>((v >> 16u) & 0xFFu));
++        body.push_back(static_cast<std::uint8_t>((v >> 8u) & 0xFFu));
++        body.push_back(static_cast<std::uint8_t>(v & 0xFFu));
++    }
++    body.insert(body.end(), data.begin(), data.end());
++    body.insert(body.end(), inst.begin(), inst.end());
++    body.insert(body.end(), addr.begin(), addr.end());
++
++    out.push_back(win);
++    out.insert(out.end(), pre.begin(), pre.end());
++    append_varint(out, body.size());
++    out.insert(out.end(), body.begin(), body.end());
++    return out;
++}
++
++std::vector<std::uint8_t> bytes(const std::string &s) { return {s.begin(), s.end()}; }
++
++std::string run_vcdiff(const std::vector<std::uint8_t> &delta, const std::string &source = "") {
++    std::istringstream d(std::string(delta.begin(), delta.end()), std::ios::binary);
++    std::istringstream s(source, std::ios::binary);
++    std::stringstream out(std::ios::in | std::ios::out | std::ios::binary);
++    apply_vcdiff_stream(d, source.empty() ? nullptr : &s, out);
++    return out.str();
++}
++
++void check(bool cond, const char *msg) {
++    if (!cond) throw std::runtime_error(msg);
++}
++
++std::uint8_t add_small(std::uint8_t n) { return static_cast<std::uint8_t>(1u + n); }
++std::uint8_t copy_small(std::uint8_t mode, std::uint8_t n) {
++    return static_cast<std::uint8_t>(19u + 16u * mode + (n - 3u));
++}
++
++} // namespace
++
++int main() {
++    const std::vector<std::uint8_t> hdr = {0xD6u, 0xC3u, 0xC4u, 0x00u, 0x00u};
++
++    // ADD + RUN
++    {
++        std::vector<std::uint8_t> tgt = bytes("hello" + std::string(300, 'x'));
++        std::vector<std::uint8_t> inst = {add_small(5), 0u};
++        append_varint(inst, 300u);
++        std::vector<std::uint8_t> d = hdr;
++        auto w = make_window(tgt, bytes("hellox"), inst, {});
++        d.insert(d.end(), w.begin(), w.end());
++        check(run_vcdiff(d) == std::string(tgt.begin(), tgt.end()), "add_run");
++    }
++
++    // COPY SELF from source + offset
++    {
++        const std::string src = "junkjunkABCDEFGHtail";
++        std::vector<std::uint8_t> inst = {copy_small(0u, 4u)};
++        std::vector<std::uint8_t> addr;
++        append_varint(addr, 2u);
++        std::vector<std::uint8_t> d = hdr;
++        auto w = make_window(bytes("CDEF"), {}, inst, addr, true, 8u, 8u);
++        d.insert(d.end(), w.begin(), w.end());
++        check(run_vcdiff(d, src) == "CDEF", "copy_source_offset");
++    }
++
++    // Overlapping COPY from target
++    {
++        std::vector<std::uint8_t> inst = {add_small(2u), copy_small(0u, 6u)};
++        std::vector<std::uint8_t> addr;
++        append_varint(addr, 0u);
++        std::vector<std::uint8_t> d = hdr;
++        auto w = make_window(bytes("abababab"), bytes("ab"), inst, addr);
++        d.insert(d.end(), w.begin(), w.end());
++        check(run_vcdiff(d) == "abababab", "overlapping_copy");
++    }
++
++    // HERE, NEAR, SAME, paired opcodes, VCD_TARGET, VCD_APPHEADER
++    {
++        const std::string src = "ABCDEFGH";
++        std::vector<std::uint8_t> inst = {copy_small(0u, 4u), copy_small(2u, 4u), copy_small(6u, 4u)};
++        std::vector<std::uint8_t> addr;
++        append_varint(addr, 0u);
++        append_varint(addr, 4u);
++        addr.push_back(0x00u);
++        std::vector<std::uint8_t> d = {0xD6u, 0xC3u, 0xC4u, 0x00u, 0x04u, 0x03u, 'a', 'p', 'p'};
++        auto w1 = make_window(bytes("ABCDEFGHABCD"), {}, inst, addr, true, 0u, 8u);
++        std::vector<std::uint8_t> addr2;
++        append_varint(addr2, 2u);
++        auto w2 = make_window(bytes("CDEF"), {}, {copy_small(0u, 4u)}, addr2, false, 0u, 0u, true, 0u, 8u);
++        d.insert(d.end(), w1.begin(), w1.end());
++        d.insert(d.end(), w2.begin(), w2.end());
++        check(run_vcdiff(d, src) == "ABCDEFGHABCDCDEF", "near_same_target_appheader");
++    }
++
++    // Error cases
++    {
++        bool threw = false;
++        try {
++            run_vcdiff(bytes("nope!"));
++        } catch (const VcdiffError &) {
++            threw = true;
++        }
++        check(threw, "bad_magic");
++
++        threw = false;
++        try {
++            std::vector<std::uint8_t> d = hdr;
++            auto w = make_window(bytes("AB"), bytes("AB"), {add_small(2u)}, {}, false, 0u, 0u, false, 0u, 0u, true,
++                                 1u, true);
++            d.insert(d.end(), w.begin(), w.end());
++            run_vcdiff(d);
++        } catch (const VcdiffError &) {
++            threw = true;
++        }
++        check(threw, "adler_mismatch");
++    }
++
++    // Streaming Sha256 multi-chunk check
++    {
++        const std::string msg = "The quick brown fox jumps over the lazy dog";
++        psprecomp::Sha256 hasher;
++        hasher.update({reinterpret_cast<const std::uint8_t *>(msg.data()), 10u});
++        hasher.update({reinterpret_cast<const std::uint8_t *>(msg.data() + 10u), msg.size() - 10u});
++        check(hasher.finish() == "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592",
++              "streaming_sha256");
++    }
++
++    std::cout << "portablekit_vcdiff_tests: all passed\n";
++    return 0;
++}

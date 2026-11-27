@@ -42,6 +42,27 @@ constexpr ProfileVariant kVariants[] = {
         .name = "English translation (Operation Decoded 1.1)",
         .executable_sha256 = "281076c9e88876c72874e80e34f19bb0fef54abf8b4573c650768814f52816e9",
         .shares_main_corpus = true,
+        .accept_at_install = false,
+    },
+};
+
+constexpr DiscPatch kDiscPatches[] = {
+    {
+        .key = "sub",
+        .name = "English (Japanese voices)",
+        .description = "Operation Decoded 1.1 translation with original Japanese voices.",
+        .patch_file = "031400B3FEBB5C3B7CC5C83776C119F7_sub.xdelta",
+        .source_sha256 = "2e103d07039f961079a78fe5abd9af3135587b78e3e98fb526a425818be8afc9",
+        .target_sha256 = "b5eb7bdbb668def7b37101ceef014ae761b2c5277941ec5267ef8f973e743c9a",
+        .target_size_bytes = 1044400128ull,
+    },
+    {
+        .key = "dub",
+        .name = "English (English voices)",
+        .description = "Operation Decoded 1.1 translation with dubbed voices.",
+        .patch_file = "031400B3FEBB5C3B7CC5C83776C119F7_dub.xdelta",
+        .source_sha256 = "2e103d07039f961079a78fe5abd9af3135587b78e3e98fb526a425818be8afc9",
+        .target_sha256 = "423fa452c9b425713977aec07b80d96be27c16052a452861e93e58caefca073f",
     },
 };
 
@@ -71,6 +92,7 @@ const GameProfile &game() {
         .decryption_key = {0xEB, 0xFF, 0x40, 0xD8, 0xB4, 0x1A, 0xE1, 0x66,
                            0x91, 0x3B, 0x8F, 0x64, 0xB6, 0xFC, 0xB7, 0x12},
         .variants = kVariants,
+        .disc_patches = kDiscPatches,
 
         // The executable is a relocatable PRX (ELF type 0xFFA0) whose image
         // spans 0x37FC00 bytes with a 67,968-byte BSS, so at the default user
