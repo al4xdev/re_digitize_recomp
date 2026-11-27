@@ -48,7 +48,7 @@ Once installed, launch `./out/bin/ReDigitizeNative`.
 | Right-stick & mouse camera | Enabled | `REDIGITIZE_NO_ANALOG_CAMERA=1` |
 | Trigger profile (`unassigned` frees LT/RT) | Configurable | `REDIGITIZE_PAD_TRIGGERS=unassigned` |
 | Battle AI reduced hesitation/wait | Enabled | `REDIGITIZE_NO_SMART_AI=1` |
-| 2x Digimon maximum lifespan | Enabled | `REDIGITIZE_NO_DOUBLE_LIFESPAN=1` |
+| Stage-scaled Digimon lifespan (4x Rookie, 2x Champion, 1.33x Ultimate, 1x Mega) | Enabled | `REDIGITIZE_NO_STAGE_LIFESPAN=1` / `REDIGITIZE_NO_DOUBLE_LIFESPAN=1` |
 | 3x faster dialogue text speed | Enabled | `REDIGITIZE_NO_FAST_TEXT=1` |
 | Multi-language string store | `en,ja` fallback | `REDIGITIZE_LANG`, `REDIGITIZE_STRINGS_DIR` |
 | Debug socket & MCP server | Disabled | `REDIGITIZE_DEBUG_SOCKET=<path>` |

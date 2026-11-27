@@ -18,6 +18,8 @@ constexpr std::uint32_t kBattleAiUpdateAddr = 0x088293A4u;
 constexpr std::uint32_t kActionWaitUpdateAddr = 0x08841D8Cu;
 constexpr std::uint32_t kEvalTimerWaitResetAddr = 0x08A07B84u;
 constexpr std::uint32_t kPartnerAdvanceTimeAddr = 0x08894694u;
+constexpr std::uint32_t kGetGlobalKeepHandleAddr = 0x089084F4u;
+constexpr std::uint32_t kGetResourceDataPtrAddr = 0x089D047Cu;
 constexpr std::uint32_t kTextSpeedTableAddr = 0x08B46F20u;
 
 constexpr std::uint32_t kBattleAiCooldownTimerOff = 0xF8u;
@@ -26,19 +28,74 @@ constexpr std::uint32_t kActionWaitElapsedOff = 0x24u;
 constexpr std::uint32_t kEvalTimerWaitTicksOff = 0x08u;
 
 constexpr std::uint32_t kSaveStateBase = 0x08B7B220u;
+constexpr std::uint32_t kPartnerArrayOff = 0x0F24u;
+constexpr std::uint32_t kPartnerStride = 0x58u;
+constexpr std::uint32_t kActivePartnerIdxOff = 0x12D8u;
 constexpr std::uint32_t kLifespanRemainingOff = 0x1384u;
 constexpr std::uint32_t kDyingCountdownOff = 0x1398u;
+constexpr std::uint32_t kKcapMagic = 0x5041434Bu;
 
 psprecomp::Runtime::RecompiledFunction g_orig_battle_ai_update = nullptr;
 psprecomp::Runtime::RecompiledFunction g_orig_action_wait_update = nullptr;
 psprecomp::Runtime::RecompiledFunction g_orig_eval_timer_wait_reset = nullptr;
 psprecomp::Runtime::RecompiledFunction g_orig_partner_advance_time = nullptr;
+psprecomp::Runtime::RecompiledFunction g_orig_get_global_keep_handle = nullptr;
+psprecomp::Runtime::RecompiledFunction g_orig_get_resource_data_ptr = nullptr;
 
-std::uint32_t g_lifespan_parity = 0u;
+std::uint32_t g_lifespan_rem = 0u;
+std::uint32_t g_species_handle = 0u;
+std::uint32_t g_species_kcap_ptr = 0u;
 
 bool env_truthy(const char *name) {
     const char *v = std::getenv(name);
     return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
+}
+
+void get_global_keep_handle_wrapper(psprecomp::CorpusRuntime &runtime, psprecomp::AllegrexContext &ctx) {
+    const std::uint32_t table_index = ctx.gpr[4];
+    if (g_orig_get_global_keep_handle != nullptr) g_orig_get_global_keep_handle(runtime, ctx);
+    if (table_index == 0u && ctx.gpr[2] != 0u) {
+        g_species_handle = ctx.gpr[2];
+    }
+}
+
+void get_resource_data_ptr_wrapper(psprecomp::CorpusRuntime &runtime, psprecomp::AllegrexContext &ctx) {
+    const std::uint32_t handle = ctx.gpr[4];
+    if (g_orig_get_resource_data_ptr != nullptr) g_orig_get_resource_data_ptr(runtime, ctx);
+    if (g_species_handle != 0u && handle == g_species_handle && ctx.gpr[2] != 0u) {
+        g_species_kcap_ptr = ctx.gpr[2];
+    }
+}
+
+std::uint8_t read_active_partner_stage(psprecomp::CorpusRuntime &runtime) {
+    if (g_species_kcap_ptr == 0u) return 0u;
+
+    auto &mem = runtime.memory();
+    const std::uint32_t active_idx = mem.aot_load32(kSaveStateBase + kActivePartnerIdxOff);
+    if (active_idx >= 8u) return 0u;
+
+    const std::uint32_t species_id =
+        mem.aot_load32(kSaveStateBase + kPartnerArrayOff + active_idx * kPartnerStride);
+    if (species_id == 0u) return 0u;
+
+    const std::uint32_t idx = (species_id > 160u ? 160u : species_id) - 1u;
+    if (mem.aot_load32(g_species_kcap_ptr) != kKcapMagic) return 0u;
+
+    const std::uint32_t count = mem.aot_load32(g_species_kcap_ptr + 0x10u);
+    if (idx >= count) return 0u;
+
+    const std::uint32_t flags = mem.aot_load32(g_species_kcap_ptr + 0x0Cu);
+    const std::uint32_t table_off = mem.aot_load32(g_species_kcap_ptr + 0x18u);
+    std::uint32_t entry_ptr = 0u;
+    if ((flags & 1u) != 0u) {
+        const std::uint32_t base_off = mem.aot_load32(g_species_kcap_ptr + table_off);
+        const std::uint32_t stride = mem.aot_load32(g_species_kcap_ptr + table_off + 4u);
+        entry_ptr = g_species_kcap_ptr + base_off + idx * stride;
+    } else {
+        const std::uint32_t item_off = mem.aot_load32(g_species_kcap_ptr + table_off + idx * 8u);
+        entry_ptr = g_species_kcap_ptr + item_off;
+    }
+    return mem.aot_load8(entry_ptr + 0x06u);
 }
 
 void battle_ai_update_wrapper(psprecomp::CorpusRuntime &runtime, psprecomp::AllegrexContext &ctx) {
@@ -87,14 +144,30 @@ void partner_advance_time_wrapper(psprecomp::CorpusRuntime &runtime, psprecomp::
 
     const std::uint32_t new_life = runtime.memory().aot_load32(kSaveStateBase + kLifespanRemainingOff);
     if (old_life > new_life) {
+        const std::uint8_t stage = read_active_partner_stage(runtime);
+        std::uint32_t drain_quarters = 2u;
+        if (stage >= 1u && stage <= 3u) {
+            drain_quarters = 1u;
+        } else if (stage == 4u) {
+            drain_quarters = 2u;
+        } else if (stage == 5u) {
+            drain_quarters = 3u;
+        } else if (stage >= 6u) {
+            drain_quarters = 4u;
+        }
+
         const std::uint32_t delta = old_life - new_life;
-        const std::uint32_t sum = delta + g_lifespan_parity;
-        const std::uint32_t refund = sum / 2u;
-        g_lifespan_parity = sum & 1u;
-        const std::uint32_t adjusted = new_life + refund;
-        runtime.memory().aot_store32(kSaveStateBase + kLifespanRemainingOff, adjusted);
-        if (new_life == 0u && adjusted > 0u && old_dying == 0u) {
-            runtime.memory().aot_store32(kSaveStateBase + kDyingCountdownOff, 0u);
+        const std::uint32_t total = delta * drain_quarters + g_lifespan_rem;
+        const std::uint32_t effective_drain = total / 4u;
+        g_lifespan_rem = total % 4u;
+        const std::uint32_t refund = delta > effective_drain ? (delta - effective_drain) : 0u;
+
+        if (refund > 0u) {
+            const std::uint32_t adjusted = new_life + refund;
+            runtime.memory().aot_store32(kSaveStateBase + kLifespanRemainingOff, adjusted);
+            if (new_life == 0u && old_dying == 0u) {
+                runtime.memory().aot_store32(kSaveStateBase + kDyingCountdownOff, 0u);
+            }
         }
     }
 }
@@ -137,7 +210,11 @@ void install_gameplay_mods(psprecomp::Runtime &runtime) {
     g_orig_action_wait_update = nullptr;
     g_orig_eval_timer_wait_reset = nullptr;
     g_orig_partner_advance_time = nullptr;
-    g_lifespan_parity = 0u;
+    g_orig_get_global_keep_handle = nullptr;
+    g_orig_get_resource_data_ptr = nullptr;
+    g_lifespan_rem = 0u;
+    g_species_handle = 0u;
+    g_species_kcap_ptr = 0u;
 
     std::vector<std::string> active;
 
@@ -151,10 +228,14 @@ void install_gameplay_mods(psprecomp::Runtime &runtime) {
         if (ok1 || ok2 || ok3) active.emplace_back("smart-ai");
     }
 
-    if (!env_truthy("REDIGITIZE_NO_DOUBLE_LIFESPAN")) {
+    if (!env_truthy("REDIGITIZE_NO_DOUBLE_LIFESPAN") && !env_truthy("REDIGITIZE_NO_STAGE_LIFESPAN")) {
+        install_hook(runtime, kGetGlobalKeepHandleAddr, &get_global_keep_handle_wrapper,
+                     g_orig_get_global_keep_handle, "redigitize_GetGlobalKeepHandle");
+        install_hook(runtime, kGetResourceDataPtrAddr, &get_resource_data_ptr_wrapper,
+                     g_orig_get_resource_data_ptr, "redigitize_GetResourceDataPtr");
         if (install_hook(runtime, kPartnerAdvanceTimeAddr, &partner_advance_time_wrapper,
                          g_orig_partner_advance_time, "redigitize_Partner_advance_time")) {
-            active.emplace_back("double-lifespan");
+            active.emplace_back("stage-lifespan");
         }
     }
 
