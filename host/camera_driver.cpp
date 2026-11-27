@@ -72,8 +72,8 @@ void camera_frame(psprecomp::Runtime &runtime) {
         const float b1 = read_f32(mem, kPitchBoundBOffset);
 
         const float deg_to_rad = kPi / 180.0f;
-        yaw = wrap_angle(yaw + turn.yaw_degrees * deg_to_rad);
-        pitch += turn.pitch_degrees * deg_to_rad;
+        yaw = wrap_angle(yaw - turn.yaw_degrees * deg_to_rad);
+        pitch -= turn.pitch_degrees * deg_to_rad;
         if (std::isfinite(b0) && std::isfinite(b1) && std::fabs(b0 - b1) > 1e-4f) {
             pitch = std::clamp(pitch, std::min(b0, b1), std::max(b0, b1));
         }

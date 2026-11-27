@@ -3,7 +3,9 @@
 #include "psprecomp/corpus_abi.hpp"
 #include "psprecomp/runtime.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -15,17 +17,28 @@ namespace redigitize {
 namespace {
 
 constexpr std::uint32_t kBattleAiUpdateAddr = 0x088293A4u;
+constexpr std::uint32_t kBattleSteeringUpdateAddr = 0x0882F198u;
 constexpr std::uint32_t kActionWaitUpdateAddr = 0x08841D8Cu;
 constexpr std::uint32_t kEvalTimerWaitResetAddr = 0x08A07B84u;
 constexpr std::uint32_t kPartnerAdvanceTimeAddr = 0x08894694u;
+constexpr std::uint32_t kPlayerMoveUpdateAddr = 0x088B9364u;
 constexpr std::uint32_t kGetGlobalKeepHandleAddr = 0x089084F4u;
 constexpr std::uint32_t kGetResourceDataPtrAddr = 0x089D047Cu;
+constexpr std::uint32_t kPadIndexAddr = 0x08B4BB68u;
 constexpr std::uint32_t kTextSpeedTableAddr = 0x08B46F20u;
 
 constexpr std::uint32_t kBattleAiCooldownTimerOff = 0xF8u;
 constexpr std::uint32_t kBattleAiCooldownFlagOff = 0xFCu;
+constexpr std::uint32_t kBattleSteeringDxOff = 0x34u;
+constexpr std::uint32_t kBattleSteeringDzOff = 0x38u;
 constexpr std::uint32_t kActionWaitElapsedOff = 0x24u;
 constexpr std::uint32_t kEvalTimerWaitTicksOff = 0x08u;
+
+constexpr std::uint32_t kPlayerMoveActiveOff = 0x58u;
+constexpr std::uint32_t kPlayerMoveRunSpeedOff = 0x64u;
+constexpr std::uint32_t kPlayerMoveWalkSpeedOff = 0x68u;
+constexpr std::uint32_t kPadStickXOff = 0x14u;
+constexpr std::uint32_t kPadStickYOff = 0x18u;
 
 constexpr std::uint32_t kSaveStateBase = 0x08B7B220u;
 constexpr std::uint32_t kPartnerArrayOff = 0x0F24u;
@@ -36,9 +49,11 @@ constexpr std::uint32_t kDyingCountdownOff = 0x1398u;
 constexpr std::uint32_t kKcapMagic = 0x5041434Bu;
 
 psprecomp::Runtime::RecompiledFunction g_orig_battle_ai_update = nullptr;
+psprecomp::Runtime::RecompiledFunction g_orig_battle_steering_update = nullptr;
 psprecomp::Runtime::RecompiledFunction g_orig_action_wait_update = nullptr;
 psprecomp::Runtime::RecompiledFunction g_orig_eval_timer_wait_reset = nullptr;
 psprecomp::Runtime::RecompiledFunction g_orig_partner_advance_time = nullptr;
+psprecomp::Runtime::RecompiledFunction g_orig_player_move_update = nullptr;
 psprecomp::Runtime::RecompiledFunction g_orig_get_global_keep_handle = nullptr;
 psprecomp::Runtime::RecompiledFunction g_orig_get_resource_data_ptr = nullptr;
 
@@ -49,6 +64,19 @@ std::uint32_t g_species_kcap_ptr = 0u;
 bool env_truthy(const char *name) {
     const char *v = std::getenv(name);
     return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
+}
+
+float load_f32(psprecomp::CorpusRuntime &mem, std::uint32_t address) {
+    const std::uint32_t bits = mem.aot_load32(address);
+    float v = 0.0f;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+void store_f32(psprecomp::CorpusRuntime &mem, std::uint32_t address, float v) {
+    std::uint32_t bits = 0u;
+    std::memcpy(&bits, &v, sizeof(bits));
+    mem.aot_store32(address, bits);
 }
 
 void get_global_keep_handle_wrapper(psprecomp::CorpusRuntime &runtime, psprecomp::AllegrexContext &ctx) {
@@ -136,6 +164,57 @@ void eval_timer_wait_reset_wrapper(psprecomp::CorpusRuntime &runtime, psprecomp:
     }
 }
 
+void battle_steering_update_wrapper(psprecomp::CorpusRuntime &runtime, psprecomp::AllegrexContext &ctx) {
+    const std::uint32_t self = ctx.gpr[4];
+    if (g_orig_battle_steering_update != nullptr) g_orig_battle_steering_update(runtime, ctx);
+    if (self != 0u) {
+        auto &mem = runtime.memory();
+        const float dx = load_f32(mem, self + kBattleSteeringDxOff);
+        const float dz = load_f32(mem, self + kBattleSteeringDzOff);
+        if (std::isfinite(dx) && std::isfinite(dz) && (dx != 0.0f || dz != 0.0f)) {
+            store_f32(mem, self + kBattleSteeringDxOff, dx * 1.35f);
+            store_f32(mem, self + kBattleSteeringDzOff, dz * 1.35f);
+        }
+    }
+}
+
+void player_move_update_wrapper(psprecomp::CorpusRuntime &runtime, psprecomp::AllegrexContext &ctx) {
+    const std::uint32_t self = ctx.gpr[4];
+    auto &mem = runtime.memory();
+    if (self == 0u || mem.aot_load32(self + kPlayerMoveActiveOff) == 0u) {
+        if (g_orig_player_move_update != nullptr) g_orig_player_move_update(runtime, ctx);
+        return;
+    }
+
+    const float base_run = load_f32(mem, self + kPlayerMoveRunSpeedOff);
+    const float base_walk = load_f32(mem, self + kPlayerMoveWalkSpeedOff);
+    if (!(std::isfinite(base_run) && std::isfinite(base_walk) && base_run > 0.0f && base_walk > 0.0f)) {
+        if (g_orig_player_move_update != nullptr) g_orig_player_move_update(runtime, ctx);
+        return;
+    }
+
+    const std::uint32_t pad_id = mem.aot_load32(kPadIndexAddr);
+    const std::uint32_t pad_addr =
+        (pad_id == 0u) ? 0x08B823C0u : (pad_id == 0xFFFFFFFDu ? 0x08B823ECu : 0x08B822A0u);
+    const float sx = load_f32(mem, pad_addr + kPadStickXOff);
+    const float sy = load_f32(mem, pad_addr + kPadStickYOff);
+    const float mag = std::clamp(std::hypot(sx, sy), 0.0f, 1.0f);
+
+    if (mag > 0.0f) {
+        const float min_walk = base_walk * 0.70f;
+        const float max_run = base_run * 1.30f;
+        const float analog_speed = min_walk + (max_run - min_walk) * mag;
+        const float sprint_speed = base_run * 1.75f * std::max(mag, 0.45f);
+        store_f32(mem, self + kPlayerMoveRunSpeedOff, analog_speed);
+        store_f32(mem, self + kPlayerMoveWalkSpeedOff, sprint_speed);
+    }
+
+    if (g_orig_player_move_update != nullptr) g_orig_player_move_update(runtime, ctx);
+
+    store_f32(mem, self + kPlayerMoveRunSpeedOff, base_run);
+    store_f32(mem, self + kPlayerMoveWalkSpeedOff, base_walk);
+}
+
 void partner_advance_time_wrapper(psprecomp::CorpusRuntime &runtime, psprecomp::AllegrexContext &ctx) {
     const std::uint32_t old_life = runtime.memory().aot_load32(kSaveStateBase + kLifespanRemainingOff);
     const std::uint32_t old_dying = runtime.memory().aot_load32(kSaveStateBase + kDyingCountdownOff);
@@ -207,9 +286,11 @@ bool patch_text_speed_table(psprecomp::Runtime &runtime) {
 
 void install_gameplay_mods(psprecomp::Runtime &runtime) {
     g_orig_battle_ai_update = nullptr;
+    g_orig_battle_steering_update = nullptr;
     g_orig_action_wait_update = nullptr;
     g_orig_eval_timer_wait_reset = nullptr;
     g_orig_partner_advance_time = nullptr;
+    g_orig_player_move_update = nullptr;
     g_orig_get_global_keep_handle = nullptr;
     g_orig_get_resource_data_ptr = nullptr;
     g_lifespan_rem = 0u;
@@ -225,7 +306,9 @@ void install_gameplay_mods(psprecomp::Runtime &runtime) {
                                       g_orig_action_wait_update, "redigitize_ActionWait_update");
         const bool ok3 = install_hook(runtime, kEvalTimerWaitResetAddr, &eval_timer_wait_reset_wrapper,
                                       g_orig_eval_timer_wait_reset, "redigitize_EvalTimerWait_reset");
-        if (ok1 || ok2 || ok3) active.emplace_back("smart-ai");
+        const bool ok4 = install_hook(runtime, kBattleSteeringUpdateAddr, &battle_steering_update_wrapper,
+                                      g_orig_battle_steering_update, "redigitize_BattleSteering_update");
+        if (ok1 || ok2 || ok3 || ok4) active.emplace_back("smart-ai");
     }
 
     if (!env_truthy("REDIGITIZE_NO_DOUBLE_LIFESPAN") && !env_truthy("REDIGITIZE_NO_STAGE_LIFESPAN")) {
@@ -242,6 +325,13 @@ void install_gameplay_mods(psprecomp::Runtime &runtime) {
     if (!env_truthy("REDIGITIZE_NO_FAST_TEXT")) {
         if (patch_text_speed_table(runtime)) {
             active.emplace_back("fast-text");
+        }
+    }
+
+    if (!env_truthy("REDIGITIZE_NO_ANALOG_RUN")) {
+        if (install_hook(runtime, kPlayerMoveUpdateAddr, &player_move_update_wrapper,
+                         g_orig_player_move_update, "redigitize_PlayerMove_update")) {
+            active.emplace_back("analog-run");
         }
     }
 
