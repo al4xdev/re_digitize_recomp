@@ -1,0 +1,492 @@
+Add a per-frame UNIX domain socket debug channel (<PREFIX>_DEBUG_SOCKET)
+supporting PAUSE, RESUME, STEP, PEEK, POKE, PAD, SHOT, STATUS, and QUIT,
+and add ui::script::enqueue() for live step injection.
+
+diff --git a/cmake/PortableKit.cmake b/cmake/PortableKit.cmake
+index f7b6f76..5d865d2 100644
+--- a/cmake/PortableKit.cmake
++++ b/cmake/PortableKit.cmake
+@@ -26,6 +26,7 @@ set(PORTABLEKIT_HOST_SOURCES
+     host/profile.cpp
+     host/app_paths.cpp
+     host/corpus_library.cpp
++    host/debug_channel.cpp
+     host/audio/atrac_decoder.cpp
+     host/movie/avc_decoder.cpp
+     host/movie/psmf_demuxer.cpp
+diff --git a/host/debug_channel.cpp b/host/debug_channel.cpp
+new file mode 100644
+index 0000000..97aea28
+--- /dev/null
++++ b/host/debug_channel.cpp
+@@ -0,0 +1,360 @@
++#include "debug_channel.hpp"
++
++#include "kernel/kernel.hpp"
++#include "profile.hpp"
++#include "psprecomp/common.hpp"
++#include "psprecomp/runtime.hpp"
++
++#if defined(PORTABLEKIT_HAS_RENDERER)
++#include "gpu/vulkan_renderer.hpp"
++#include "ui/input_script.hpp"
++#endif
++
++#include <algorithm>
++#include <cctype>
++#include <cerrno>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <sstream>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#if !defined(_WIN32)
++#include <fcntl.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++#endif
++
++namespace portablekit::debug {
++
++#if !defined(_WIN32)
++namespace {
++
++constexpr std::size_t kMaxPeekBytes = 65536u;
++
++#if defined(MSG_NOSIGNAL)
++constexpr int kSendFlags = MSG_NOSIGNAL;
++#else
++constexpr int kSendFlags = 0;
++#endif
++
++struct Client {
++    int fd = -1;
++    std::string rx;
++};
++
++struct State {
++    bool initialized = false;
++    int listen_fd = -1;
++    std::string socket_path;
++    std::vector<Client> clients;
++    bool paused = false;
++    bool quitting = false;
++    std::uint64_t steps_remaining = 0u;
++    int step_waiter_fd = -1;
++    std::uint64_t frame_count = 0u;
++
++    ~State() {
++        for (const Client &c : clients) ::close(c.fd);
++        if (listen_fd >= 0) ::close(listen_fd);
++        if (!socket_path.empty()) ::unlink(socket_path.c_str());
++    }
++};
++
++State &state() {
++    static State s;
++    return s;
++}
++
++void set_nonblocking(int fd) {
++    const int flags = ::fcntl(fd, F_GETFL, 0);
++    if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
++}
++
++void send_line(int fd, std::string_view line) {
++    std::string buf(line);
++    if (buf.empty() || buf.back() != '\n') buf.push_back('\n');
++    std::size_t sent = 0u;
++    while (sent < buf.size()) {
++        const ssize_t n = ::send(fd, buf.data() + sent, buf.size() - sent, kSendFlags);
++        if (n > 0) {
++            sent += static_cast<std::size_t>(n);
++        } else if (n < 0 && errno == EINTR) {
++            continue;
++        } else {
++            break;
++        }
++    }
++}
++
++void close_client(State &s, std::size_t idx) {
++    const int fd = s.clients[idx].fd;
++    if (s.step_waiter_fd == fd) s.step_waiter_fd = -1;
++    ::close(fd);
++    s.clients.erase(s.clients.begin() + static_cast<std::ptrdiff_t>(idx));
++}
++
++void accept_clients(State &s) {
++    if (s.listen_fd < 0) return;
++    for (;;) {
++        const int fd = ::accept(s.listen_fd, nullptr, nullptr);
++        if (fd < 0) break;
++        set_nonblocking(fd);
++        s.clients.push_back({fd, {}});
++    }
++}
++
++void init_if_needed(State &s) {
++    if (s.initialized) return;
++    s.initialized = true;
++    const char *path = portablekit::env("DEBUG_SOCKET");
++    if (path == nullptr || *path == '\0') return;
++    if (std::strlen(path) >= sizeof(sockaddr_un{}.sun_path)) {
++        std::cerr << "[debug] socket path too long: " << path << "\n";
++        return;
++    }
++    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
++    if (fd < 0) {
++        std::cerr << "[debug] cannot create socket: " << std::strerror(errno) << "\n";
++        return;
++    }
++    ::unlink(path);
++    sockaddr_un addr{};
++    addr.sun_family = AF_UNIX;
++    std::strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1u);
++    if (::bind(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0 || ::listen(fd, 8) != 0) {
++        std::cerr << "[debug] cannot bind/listen " << path << ": " << std::strerror(errno) << "\n";
++        ::close(fd);
++        return;
++    }
++    set_nonblocking(fd);
++    s.listen_fd = fd;
++    s.socket_path = path;
++    s.paused = portablekit::env_set("DEBUG_PAUSE");
++    std::cout << "[debug] listening on " << path << (s.paused ? " (paused)" : "") << std::endl;
++}
++
++bool parse_hex_bytes(std::string_view hex, std::vector<std::uint8_t> &out) {
++    if (hex.size() % 2u != 0u || hex.empty()) return false;
++    out.clear();
++    out.reserve(hex.size() / 2u);
++    auto nibble = [](char c) -> int {
++        if (c >= '0' && c <= '9') return c - '0';
++        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
++        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
++        return -1;
++    };
++    for (std::size_t i = 0u; i < hex.size(); i += 2u) {
++        const int hi = nibble(hex[i]);
++        const int lo = nibble(hex[i + 1u]);
++        if (hi < 0 || lo < 0) return false;
++        out.push_back(static_cast<std::uint8_t>((hi << 4) | lo));
++    }
++    return true;
++}
++
++std::string encode_hex(const std::uint8_t *data, std::size_t size) {
++    static constexpr char kHex[] = "0123456789abcdef";
++    std::string out;
++    out.reserve(size * 2u);
++    for (std::size_t i = 0u; i < size; ++i) {
++        out.push_back(kHex[data[i] >> 4u]);
++        out.push_back(kHex[data[i] & 0x0Fu]);
++    }
++    return out;
++}
++
++std::string status_line(const State &s, const psprecomp::Runtime &rt) {
++    std::ostringstream oss;
++    oss << "OK frame=" << s.frame_count << " paused=" << (s.paused ? 1 : 0) << " time_us=" << kernel().now_us()
++        << " pc=0x" << std::hex << rt.cpu().pc;
++    return oss.str();
++}
++
++void handle_command(State &s, int fd, std::string_view line, psprecomp::Runtime &rt,
++                    gpu::VulkanRenderer *renderer) {
++    while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.remove_suffix(1u);
++    if (line.empty()) return;
++    const auto sp = line.find(' ');
++    const std::string_view cmd = sp == std::string_view::npos ? line : line.substr(0u, sp);
++    std::string_view rest = sp == std::string_view::npos ? std::string_view{} : line.substr(sp + 1u);
++    while (!rest.empty() && rest.front() == ' ') rest.remove_prefix(1u);
++
++    if (cmd == "PING") {
++        send_line(fd, "OK " + std::to_string(s.frame_count));
++    } else if (cmd == "STATUS") {
++        send_line(fd, status_line(s, rt));
++    } else if (cmd == "PAUSE") {
++        s.paused = true;
++        s.steps_remaining = 0u;
++        send_line(fd, "OK frame=" + std::to_string(s.frame_count));
++    } else if (cmd == "RESUME") {
++        s.paused = false;
++        s.steps_remaining = 0u;
++        send_line(fd, "OK frame=" + std::to_string(s.frame_count));
++    } else if (cmd == "STEP") {
++        std::uint64_t count = 1u;
++        if (!rest.empty()) {
++            char *end = nullptr;
++            count = std::strtoull(std::string(rest).c_str(), &end, 0);
++            if (count == 0u || end == nullptr || *end != '\0') {
++                send_line(fd, "ERR invalid step count");
++                return;
++            }
++        }
++        s.steps_remaining = count;
++        s.step_waiter_fd = fd;
++        s.paused = false;
++    } else if (cmd == "PEEK") {
++        const auto sp2 = rest.find(' ');
++        if (sp2 == std::string_view::npos) {
++            send_line(fd, "ERR usage: PEEK <addr_hex> <len>");
++            return;
++        }
++        const std::string addr_str(rest.substr(0u, sp2));
++        const std::string len_str(rest.substr(sp2 + 1u));
++        const std::uint32_t addr = static_cast<std::uint32_t>(std::strtoul(addr_str.c_str(), nullptr, 16));
++        const std::size_t len = static_cast<std::size_t>(std::strtoull(len_str.c_str(), nullptr, 0));
++        if (len == 0u || len > kMaxPeekBytes) {
++            send_line(fd, "ERR invalid length");
++            return;
++        }
++        try {
++            const std::uint8_t *ptr = rt.memory().raw_pointer(addr, len);
++            send_line(fd, "OK " + encode_hex(ptr, len));
++        } catch (const psprecomp::Error &e) {
++            send_line(fd, std::string("ERR ") + e.what());
++        }
++    } else if (cmd == "POKE") {
++        const auto sp2 = rest.find(' ');
++        if (sp2 == std::string_view::npos) {
++            send_line(fd, "ERR usage: POKE <addr_hex> <hex_bytes>");
++            return;
++        }
++        const std::string addr_str(rest.substr(0u, sp2));
++        std::string_view hex = rest.substr(sp2 + 1u);
++        while (!hex.empty() && hex.front() == ' ') hex.remove_prefix(1u);
++        const std::uint32_t addr = static_cast<std::uint32_t>(std::strtoul(addr_str.c_str(), nullptr, 16));
++        std::vector<std::uint8_t> bytes;
++        if (!parse_hex_bytes(hex, bytes)) {
++            send_line(fd, "ERR invalid hex bytes");
++            return;
++        }
++        try {
++            std::uint8_t *ptr = rt.memory().raw_pointer(addr, bytes.size());
++            std::memcpy(ptr, bytes.data(), bytes.size());
++            send_line(fd, "OK " + std::to_string(bytes.size()));
++        } catch (const psprecomp::Error &e) {
++            send_line(fd, std::string("ERR ") + e.what());
++        }
++    } else if (cmd == "PAD") {
++#if defined(PORTABLEKIT_HAS_RENDERER)
++        if (rest.empty()) {
++            send_line(fd, "ERR usage: PAD <step>");
++            return;
++        }
++        ui::script::enqueue(rest);
++        send_line(fd, "OK");
++#else
++        send_line(fd, "ERR no renderer");
++#endif
++    } else if (cmd == "SHOT") {
++#if defined(PORTABLEKIT_HAS_RENDERER)
++        if (renderer == nullptr || !renderer->available() || rest.empty()) {
++            send_line(fd, "ERR capture unavailable");
++            return;
++        }
++        if (renderer->capture_frame(std::string(rest))) send_line(fd, "OK " + std::string(rest));
++        else send_line(fd, "ERR capture failed");
++#else
++        (void)renderer;
++        send_line(fd, "ERR no renderer");
++#endif
++    } else if (cmd == "QUIT") {
++        send_line(fd, "OK");
++        s.paused = false;
++        s.quitting = true;
++        s.steps_remaining = 0u;
++        rt.stop("debug quit");
++    } else {
++        send_line(fd, "ERR unknown command");
++    }
++}
++
++void poll_clients(State &s, psprecomp::Runtime &rt, gpu::VulkanRenderer *renderer) {
++    accept_clients(s);
++    for (std::size_t i = 0u; i < s.clients.size();) {
++        char buf[4096];
++        const ssize_t n = ::recv(s.clients[i].fd, buf, sizeof(buf), 0);
++        if (n > 0) {
++            s.clients[i].rx.append(buf, static_cast<std::size_t>(n));
++            for (;;) {
++                const auto nl = s.clients[i].rx.find('\n');
++                if (nl == std::string::npos) break;
++                const std::string line = s.clients[i].rx.substr(0u, nl);
++                s.clients[i].rx.erase(0u, nl + 1u);
++                handle_command(s, s.clients[i].fd, line, rt, renderer);
++            }
++            ++i;
++        } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
++            close_client(s, i);
++        } else {
++            ++i;
++        }
++    }
++}
++
++} // namespace
++
++void frame(psprecomp::Runtime &runtime, gpu::VulkanRenderer *renderer) {
++    State &s = state();
++    init_if_needed(s);
++    if (s.listen_fd < 0) return;
++
++    ++s.frame_count;
++    if (s.steps_remaining > 0u) {
++        --s.steps_remaining;
++        if (s.steps_remaining == 0u) {
++            s.paused = true;
++            if (s.step_waiter_fd >= 0) {
++                send_line(s.step_waiter_fd, "OK frame=" + std::to_string(s.frame_count));
++                s.step_waiter_fd = -1;
++            }
++        }
++    }
++
++    poll_clients(s, runtime, renderer);
++    if (!s.paused) return;
++
++#if defined(PORTABLEKIT_HAS_RENDERER)
++    if (renderer != nullptr && renderer->available()) renderer->pause_interpolation();
++#endif
++    while (s.paused && !s.quitting) {
++#if defined(PORTABLEKIT_HAS_RENDERER)
++        if (renderer != nullptr && renderer->available() && !renderer->pump_events()) {
++            s.quitting = true;
++            runtime.stop("window closed");
++            break;
++        }
++#endif
++        std::vector<pollfd> fds;
++        fds.push_back({s.listen_fd, POLLIN, 0});
++        for (const Client &c : s.clients) fds.push_back({c.fd, POLLIN, 0});
++        ::poll(fds.data(), static_cast<nfds_t>(fds.size()), 16);
++        poll_clients(s, runtime, renderer);
++    }
++    kernel().resync_real_time();
++}
++
++#else
++
++void frame(psprecomp::Runtime &, gpu::VulkanRenderer *) {}
++
++#endif
++
++} // namespace portablekit::debug
+diff --git a/host/debug_channel.hpp b/host/debug_channel.hpp
+new file mode 100644
+index 0000000..a17e55d
+--- /dev/null
++++ b/host/debug_channel.hpp
+@@ -0,0 +1,17 @@
++#pragma once
++
++namespace psprecomp {
++class Runtime;
++}
++
++namespace portablekit::gpu {
++class VulkanRenderer;
++}
++
++namespace portablekit::debug {
++
++// Polls the debug socket (configured by <PREFIX>_DEBUG_SOCKET) once per game
++// frame. When paused, blocks until RESUME, STEP, or QUIT arrives.
++void frame(psprecomp::Runtime &runtime, gpu::VulkanRenderer *renderer);
++
++} // namespace portablekit::debug
+diff --git a/host/hle/hle_media.cpp b/host/hle/hle_media.cpp
+index 6466f01..d5fd3ca 100644
+--- a/host/hle/hle_media.cpp
++++ b/host/hle/hle_media.cpp
+@@ -18,6 +18,7 @@
+ #include "camera_probe.hpp"
+ #include "camera/camera_input.hpp"
+ #include "camera/camera_driver.hpp"
++#include "debug_channel.hpp"
+ #include "input/bindings.hpp"
+ #include "settings/settings.hpp"
+ #include "gpu/ge_state.hpp"
+@@ -364,6 +365,7 @@ void present_frame(Runtime &rt) {
+ #if defined(PORTABLEKIT_HAS_RENDERER)
+     if (!media().renderer || !media().renderer->available()) {
+         perf::end_frame(kernel().now_us());
++        debug::frame(rt, nullptr);
+         return;
+     }
+     gpu::VulkanRenderer &renderer = *media().renderer;
+@@ -463,7 +465,9 @@ void present_frame(Runtime &rt) {
+         rt.stop("window closed");
+     } else if (ui::take_quit_request()) {
+         rt.stop("quit from the menu");
+-    } else if (!ui::menu_over_game() && ui::menu_requested()) {
++    } else {
++        debug::frame(rt, &renderer);
++        if (!ui::menu_over_game() && ui::menu_requested()) {
+         if (ui::menu_pauses()) {
+             // The menu pauses the game: guest code and emulated time stand
+             // still while it runs in here, and the device stops playing.
+@@ -484,9 +488,10 @@ void present_frame(Runtime &rt) {
+             ui::open_menu_over_game();
+         }
+     }
++    }
+ #else
+-    (void)rt;
+     perf::end_frame(kernel().now_us());
++    debug::frame(rt, nullptr);
+ #endif
+ }
+ 
+diff --git a/host/ui/input_script.cpp b/host/ui/input_script.cpp
+index 2b174f2..eba0a98 100644
+--- a/host/ui/input_script.cpp
++++ b/host/ui/input_script.cpp
+@@ -329,6 +329,18 @@ void attach_pad(State &s) {
+ 
+ } // namespace
+ 
++void enqueue(std::string_view step_line) {
++    State &s = state();
++    if (!s.attached) attach();
++    if (s.pad == nullptr) attach_pad(s);
++    Step step;
++    if (parse_step(std::string(step_line), s.frame, step)) {
++        if (mouse_step(step.action)) Layer::get().renderer().set_scripted_input(true);
++        s.steps.push_back(std::move(step));
++        sort_steps(s);
++    }
++}
++
+ void tick() {
+     State &s = state();
+     if (s.steps.empty() && s.releases.empty() && s.live_path.empty() && !s.sensors) return;
+diff --git a/host/ui/input_script.hpp b/host/ui/input_script.hpp
+index b7be24d..2bb7c37 100644
+--- a/host/ui/input_script.hpp
++++ b/host/ui/input_script.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <string_view>
++
+ // <prefix>_INPUT_SCRIPT: scripted input for testing the interface without a
+ // person at the controls, the way <prefix>_AUTO_CONFIRM walks through the game.
+ //
+@@ -53,6 +55,8 @@ namespace portablekit::ui::script {
+ 
+ // Reads the script and, if it presses gamepad buttons, connects the virtual pad.
+ void attach();
++// Enqueues one step (same syntax as INPUT_LIVE, relative to the current frame).
++void enqueue(std::string_view step_line);
+ // Runs the steps due at this frame. Called before each pump.
+ void tick();
+ 
