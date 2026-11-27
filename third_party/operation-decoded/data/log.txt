@@ -1,0 +1,16 @@
+Version Log 
+
+1.1
+
+- Fixes the PSP Bug on both, dub and sub versions various people have experienced
+- Various typo fixes
+
+1.0
+Initial release.  
+
+- Known bugs: Playing on some builds of an emulator may allow 
+names longer than 8 chars, which can cause garbage characters. 
+This bug was already present in the original version and may or may
+not be fixed in the future.
+
+Please report any bugs you find to OpDecoded@gmail.com

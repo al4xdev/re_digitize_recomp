@@ -5,16 +5,29 @@ import argparse
 import collections
 import json
 import sys
+import time
 from pathlib import Path
 
 from . import arcv as arcv_mod
-from . import btx, kcap
+from . import btx, kcap, strings
+from . import iso as iso_mod
+from . import layout as L
+from . import setup as setup_mod
+from . import vcdiff
 
-DEFAULT_ROOT = "game/jp/disc/PSP_GAME/USRDIR"
+LEGACY_USRDIR = L.REPO_ROOT / "game/jp/disc/PSP_GAME/USRDIR"
+
+
+def _usrdir(args) -> Path:
+    """--usrdir, else the disc extracted by `setup`, else game/jp/disc."""
+    if getattr(args, "usrdir", None):
+        return Path(args.usrdir)
+    local = L.Layout(L.DEFAULT_ROOT).usrdir_jp
+    return local if (local / "ARCV0.BIN").is_file() else LEGACY_USRDIR
 
 
 def _open(args) -> arcv_mod.Arcv:
-    root = Path(args.usrdir)
+    root = _usrdir(args)
     return arcv_mod.Arcv(root / "ARCV0.BIN", root / "ARCVINFO.BIN")
 
 
@@ -57,22 +70,6 @@ def cmd_extract(args) -> int:
     return 0
 
 
-def _chunks(entry_data: bytes):
-    """Yield (path, bytes, trailing bytes) for every BTX chunk inside one archive entry."""
-    if entry_data[:4] == b"KCAP":
-        k = kcap.parse(entry_data)
-        base = {(): 0}  # path -> absolute offset inside entry_data
-        for p, n, par in kcap.walk(k):
-            base[p] = base[p[:-1]] + n.offset
-            if n.kind == "BTX":
-                chunk = par.child_bytes(n)
-                # bytes after the chunk, for strings stored past its end (EN)
-                yield (".".join(map(str, p)), chunk,
-                       entry_data[base[p] + len(chunk):])
-    elif kcap.classify(entry_data) == "BTX":
-        yield "", entry_data, b""
-
-
 def cmd_text(args) -> int:
     out = Path(args.out)
     total = files = 0
@@ -80,7 +77,7 @@ def cmd_text(args) -> int:
     with _open(args) as a:
         for e in a.info.entries:
             rows = []
-            for path, chunk, extra in _chunks(a.read(e)):
+            for path, chunk, extra in strings.chunks(a.read(e)):
                 for ln in btx.parse(chunk, extra):
                     row = {"chunk": path, "id": ln.id,
                            "speaker": ln.speaker, "voice": ln.voice,
@@ -108,19 +105,145 @@ def cmd_text(args) -> int:
     return 0
 
 
+def _fail(msg: str) -> int:
+    print(f"error: {msg}", file=sys.stderr)
+    return 1
+
+
+def cmd_setup(args) -> int:
+    try:
+        setup_mod.run_setup(Path(args.iso), args.patch, Path(args.out))
+    except setup_mod.SetupError as e:
+        return _fail(str(e))
+    return 0
+
+
+def cmd_doctor(args) -> int:
+    ready = setup_mod.run_doctor(Path(args.out), Path(args.iso) if args.iso else None)
+    return 0 if ready else 1
+
+
+def cmd_iso_list(args) -> int:
+    with iso_mod.Iso(args.iso) as i:
+        for e in i.entries():
+            print(f"{'d' if e.is_dir else '-'} {e.size:>12} {e.path}")
+    return 0
+
+
+def cmd_iso_extract(args) -> int:
+    with iso_mod.Iso(args.iso) as i:
+        try:
+            n, total = i.extract(args.out, only=args.file)
+        except FileNotFoundError as e:
+            return _fail(f"not in the image: {e}")
+    print(f"extracted {n} files, {total} bytes -> {args.out}")
+    return 0
+
+
+def cmd_patch_apply(args) -> int:
+    t = time.time()
+    try:
+        n = vcdiff.apply(args.delta, args.source, args.out)
+    except vcdiff.VcdiffError as e:
+        return _fail(f"{args.delta}: {e}")
+    print(f"wrote {n} bytes -> {args.out} ({time.time() - t:.1f}s)")
+    print("sha256", L.sha256_file(args.out))
+    return 0
+
+
+def cmd_strings_export(args) -> int:
+    res = strings.export(_usrdir(args))
+    strings.write(res.strings, args.out)
+    print(f"{len(res.strings)} strings ({res.repeats} repeated ids suffixed) "
+          f"-> {args.out}")
+    return 0
+
+
+def cmd_strings_show(args) -> int:
+    base = Path(args.root) / "strings"
+    found = False
+    for lang in ("ja", "en"):
+        path = base / f"{lang}.json"
+        if not path.is_file():
+            print(f"{lang}: {path} missing (run setup)")
+            continue
+        table = strings.load(path)
+        v = table.get(args.id)
+        if v is None:
+            print(f"{lang}: (no such id)")
+            near = [k for k in table if k.startswith(args.id)][:5]
+            for k in near:
+                print(f"  did you mean {k}")
+            continue
+        found = True
+        print(f"{lang}: speaker={v['speaker']} voice={v['voice']}")
+        print("  " + v["text"].replace("\n", "\n  "))
+    return 0 if found else 1
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="redigitize")
-    ap.add_argument("--usrdir", default=DEFAULT_ROOT,
-                    help="directory holding ARCV0.BIN and ARCVINFO.BIN")
+    ap = argparse.ArgumentParser(
+        prog="redigitize",
+        description="Digimon World Re:Digitize (PSP) developer tool; start with "
+                    "`setup --iso PATH`, then `doctor`.")
+    ap.add_argument("--usrdir", default=None,
+                    help="directory holding ARCV0.BIN and ARCVINFO.BIN "
+                         "(default: the disc extracted by setup, else game/jp/disc/...)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("info").set_defaults(fn=cmd_info)
-    p = sub.add_parser("extract")
+
+    p = sub.add_parser("setup", help="verify the disc, extract, apply the English "
+                                     "patch, export strings (idempotent)")
+    p.add_argument("--iso", required=True, help="original Japanese ISO (NPJH-50588)")
+    p.add_argument("--patch", choices=L.PATCH_CHOICES, default="sub",
+                   help="sub = Japanese voices + English subtitles (default), "
+                        "dub = English voices, none = Japanese only")
+    p.add_argument("--out", default=str(L.DEFAULT_ROOT), help="data root (default: .local)")
+    p.set_defaults(fn=cmd_setup)
+
+    p = sub.add_parser("doctor", help="show what is set up and how to fix the rest")
+    p.add_argument("--iso", help="ISO to check (default: game/jp/*.iso)")
+    p.add_argument("--out", default=str(L.DEFAULT_ROOT))
+    p.set_defaults(fn=cmd_doctor)
+
+    sub.add_parser("info", help="validate the archive and print stats").set_defaults(fn=cmd_info)
+    p = sub.add_parser("extract", help="extract every ARCV0 entry")
     p.add_argument("--out", default=".dumps/data/arcv")
     p.set_defaults(fn=cmd_extract)
-    p = sub.add_parser("text")
+    p = sub.add_parser("text", help="dump BTX text per archive entry as JSON lines")
     p.add_argument("--out", default=".dumps/data/text")
     p.add_argument("--samples", type=int, default=10)
     p.set_defaults(fn=cmd_text)
+
+    p = sub.add_parser("iso", help="read PSP ISOs").add_subparsers(dest="sub", required=True)
+    q = p.add_parser("list")
+    q.add_argument("iso")
+    q.set_defaults(fn=cmd_iso_list)
+    q = p.add_parser("extract")
+    q.add_argument("iso")
+    q.add_argument("--out", required=True)
+    q.add_argument("--file", help="extract only this path (e.g. PSP_GAME/SYSDIR/EBOOT.BIN)")
+    q.set_defaults(fn=cmd_iso_extract)
+
+    p = sub.add_parser("patch", help="VCDIFF/xdelta patches").add_subparsers(
+        dest="sub", required=True)
+    q = p.add_parser("apply")
+    q.add_argument("--source", required=True)
+    q.add_argument("--delta", required=True)
+    q.add_argument("--out", required=True)
+    q.set_defaults(fn=cmd_patch_apply)
+
+    p = sub.add_parser("strings", help="flat JSON string tables").add_subparsers(
+        dest="sub", required=True)
+    q = p.add_parser("export")
+    q.add_argument("--usrdir", default=argparse.SUPPRESS)
+    q.add_argument("--lang", required=True, help="label only (ja, en, ...); informational")
+    q.add_argument("--out", required=True)
+    q.set_defaults(fn=cmd_strings_export)
+    q = p.add_parser("show", help="print one string in ja and en")
+    q.add_argument("id", help='"<entry>#<chunk>#<text id>"')
+    q.add_argument("--root", default=str(L.DEFAULT_ROOT))
+    q.set_defaults(fn=cmd_strings_show)
+
     args = ap.parse_args(argv)
     return args.fn(args)
 
