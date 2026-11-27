@@ -41,6 +41,13 @@ Struct layouts are documented in each module docstring.
   TTPO (7665) sits inside typed raw blocks (not direct KCAP children).
 - BTX: 3661 chunks parse cleanly, 17,379 strings, no decoding errors.
 
+## English fan patch quirks (handled)
+
+- `camp/EndrollPack.pack`: KCAP header size field is stale (smaller than the last
+  child's end) and its BTX has string pointers past the chunk end, into the tail of
+  the entry. `kcap.parse` extends the size to the child table; `btx.parse(extra=...)`
+  reads strings from the bytes after the chunk. JP output is unchanged.
+
 ## Not understood / unverified
 
 - Meaning of the 32-byte `MARV` per-entry records and the 24-byte "extra" records

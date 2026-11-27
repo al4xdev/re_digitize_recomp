@@ -58,14 +58,19 @@ def cmd_extract(args) -> int:
 
 
 def _chunks(entry_data: bytes):
-    """Yield (path, bytes) for every BTX chunk inside one archive entry."""
+    """Yield (path, bytes, trailing bytes) for every BTX chunk inside one archive entry."""
     if entry_data[:4] == b"KCAP":
         k = kcap.parse(entry_data)
+        base = {(): 0}  # path -> absolute offset inside entry_data
         for p, n, par in kcap.walk(k):
+            base[p] = base[p[:-1]] + n.offset
             if n.kind == "BTX":
-                yield ".".join(map(str, p)), par.child_bytes(n)
+                chunk = par.child_bytes(n)
+                # bytes after the chunk, for strings stored past its end (EN)
+                yield (".".join(map(str, p)), chunk,
+                       entry_data[base[p] + len(chunk):])
     elif kcap.classify(entry_data) == "BTX":
-        yield "", entry_data
+        yield "", entry_data, b""
 
 
 def cmd_text(args) -> int:
@@ -75,8 +80,8 @@ def cmd_text(args) -> int:
     with _open(args) as a:
         for e in a.info.entries:
             rows = []
-            for path, chunk in _chunks(a.read(e)):
-                for ln in btx.parse(chunk):
+            for path, chunk, extra in _chunks(a.read(e)):
+                for ln in btx.parse(chunk, extra):
                     row = {"chunk": path, "id": ln.id,
                            "speaker": ln.speaker, "voice": ln.voice,
                            "text": ln.text}

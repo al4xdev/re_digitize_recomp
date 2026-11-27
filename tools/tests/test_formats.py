@@ -55,6 +55,29 @@ class SyntheticTests(unittest.TestCase):
         kinds = [(p, n.kind) for p, n, _ in kcap.walk(k)]
         self.assertEqual(kinds, [((0,), "KCAP"), ((0, 0), "BTX"), ((1,), "void")])
 
+    def test_stale_size_field(self):
+        # EN EndrollPack: header size field smaller than the last child's end,
+        # but the bytes are present (the entry data is longer than the field).
+        payload = b"\x01" * 0x40
+        raw = (b"KCAP" + struct.pack("<7I", 1, 0x28, 0x10000, 1, 0, 0x20, 0)
+               + struct.pack("<II", 0x28, len(payload)) + payload)
+        k = kcap.parse(raw)
+        self.assertEqual(k.size, 0x28 + len(payload))
+        self.assertEqual(k.children[0].kind, "raw")
+        with self.assertRaises(kcap.KcapError):
+            kcap.parse(raw[:-1])
+
+    def test_btx_strings_past_chunk(self):
+        # EN EndrollPack layout: plain BTX whose string pointers leave the chunk.
+        table = 0x18
+        raw = (b"BTX " + struct.pack("<IIIII", 1, 0x10, 0, 1, 1)
+               + struct.pack("<II", 7, 0x20 - table))
+        extra = b"\0" * (0x20 - len(raw)) + "ok".encode("utf-16-le") + b"\0\0"
+        with self.assertRaises(btx.BtxError):
+            btx.parse(raw)
+        self.assertEqual([(l.id, l.text) for l in btx.parse(raw, extra)],
+                         [(7, "ok")])
+
     def test_bad_magic(self):
         with self.assertRaises(kcap.KcapError):
             kcap.parse(b"XXXX" + b"\0" * 64)

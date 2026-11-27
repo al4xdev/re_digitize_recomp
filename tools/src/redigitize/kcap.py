@@ -4,7 +4,9 @@ Layout (little endian), measured on the PSP data:
 
   0x00 char[4] "KCAP"
   0x04 u32     version (1)
-  0x08 u32     size of the whole container (<= bytes available)
+  0x08 u32     size of the whole container (<= bytes available).  Can be stale
+               (smaller than the furthest child end) on the English patch's
+               camp/EndrollPack.pack; the reader then extends it to the table.
   0x0C u32     flags (0x10000 on plain packs, 0 on typed ones; meaning unknown)
   0x10 u32     entry count
   0x14 u32     type-name entry count (0 everywhere on PSP)
@@ -77,6 +79,13 @@ def parse(data: bytes, *, recurse: bool = True) -> Kcap:
         raise KcapError(f"unsupported KCAP version {ver}")
     if size > len(data) or size < hsize or hsize + 8 * count > size:
         raise KcapError("inconsistent KCAP header")
+    # The English fan patch grew a child of camp/EndrollPack.pack without
+    # updating the header's size field; trust the table when it still fits in
+    # the bytes we were given.
+    for i in range(count):
+        off, sz = struct.unpack_from("<II", data, hsize + 8 * i)
+        if off + sz > size and off + sz <= len(data):
+            size = off + sz
     data = data[:size]
     tag = data[0x20:0x24] if hsize > 0x20 else b""
     k = Kcap(data, ver, size, flags, count, hsize, tag)
