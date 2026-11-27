@@ -7,6 +7,7 @@
 // offset 0xD0 of EBOOT.BIN.
 
 #include "app_paths.hpp"
+#include "gpu/frame_interpolation.hpp"
 #include "install/user_data.hpp"
 #include "profile.hpp"
 #include "strings.hpp"
@@ -37,6 +38,12 @@ constexpr SaveFolder kSaveFolders[] = {
 constexpr TriggerProfile kTriggerProfiles[] = {
     {"unassigned", "Unassigned (L / R on bumpers only)", 0u, 0u},
 };
+
+constexpr gpu::interpolation::CutThresholds kInterpolationThresholds = [] {
+    gpu::interpolation::CutThresholds t{};
+    t.through = true;
+    return t;
+}();
 
 constexpr std::uint64_t kCodeUnitHashes[] = {
 #include "code_unit_hashes.inc"
@@ -176,8 +183,9 @@ const GameProfile &game() {
 
         .trigger_profiles = kTriggerProfiles,
         .trigger_profiles_note = "Unassigned: leaves LT and RT free so only LB and RB press L and R.",
-
         .patch_loaded_image = &init_strings,
+        .renderer_aspect_fill = true,
+        .interpolation_thresholds = &kInterpolationThresholds,
 
         // The game's own frame is 3 vblanks long: the perf line reads
         // "game 20.0" at 100% speed in the menus and in the field alike. The

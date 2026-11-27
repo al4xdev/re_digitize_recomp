@@ -1,0 +1,84 @@
+Allow ports to opt into renderer-side Aspect::Fill scaling
+(GameProfile::renderer_aspect_fill) by scaling perspective projections'
+X axis from PSP's 480:272 to the target aspect ratio, including in
+interpolated draw summaries. <PREFIX>_NO_ASPECT_FILL disables it.
+
+diff --git a/host/gpu/vulkan_renderer.cpp b/host/gpu/vulkan_renderer.cpp
+index 461d246..b9bdd80 100644
+--- a/host/gpu/vulkan_renderer.cpp
++++ b/host/gpu/vulkan_renderer.cpp
+@@ -5791,7 +5791,9 @@ void VulkanRenderer::set_aspect(settings::Aspect aspect) {
+     impl_->follow_window();
+ }
+ 
+-bool VulkanRenderer::supports_fill() noexcept { return portablekit::game().view_aspect_frame != nullptr; }
++bool VulkanRenderer::supports_fill() noexcept {
++    return portablekit::game().view_aspect_frame != nullptr || portablekit::game().renderer_aspect_fill;
++}
+ 
+ settings::Aspect VulkanRenderer::usable_aspect(settings::Aspect aspect) noexcept {
+     // Fill spreads the game's 480x272 over the window and counts on the game
+@@ -6946,8 +6948,27 @@ void VulkanRenderer::submit(const DrawCall &call, const GuestMemory &memory) {
+     VkPipeline pipeline = impl.pipeline_for(key);
+     if (pipeline == VK_NULL_HANDLE) return;
+ 
++    static const bool no_aspect_fill = portablekit::env_set("NO_ASPECT_FILL");
++    const auto adjusted_projection = [&] {
++        interpolation::Matrix proj = call.projection;
++        if (portablekit::game().renderer_aspect_fill && !no_aspect_fill && impl.aspect == settings::Aspect::Fill &&
++            !call.through && !call.clear_mode && !interpolation::is_orthographic(proj) &&
++            impl.target_extent.height != 0u) {
++            const float psp_aspect = static_cast<float>(kPspWidth) / static_cast<float>(kPspHeight);
++            const float target_aspect =
++                static_cast<float>(impl.target_extent.width) / static_cast<float>(impl.target_extent.height);
++            const float scale_x = psp_aspect / target_aspect;
++            proj[0] *= scale_x;
++            proj[4] *= scale_x;
++            proj[8] *= scale_x;
++            proj[12] *= scale_x;
++        }
++        return proj;
++    };
++    const interpolation::Matrix projection = adjusted_projection();
++
+     PushConstants push{};
+-    push.transform = multiply(call.projection, view_world);
++    push.transform = multiply(projection, view_world);
+     push.viewport = {static_cast<float>(kPspWidth), static_cast<float>(kPspHeight), call.through ? 1.0f : 0.0f,
+                      (fogged ? kPushFog : 0.0f) + (lit ? kPushLighting : 0.0f)};
+     push.view_z = {view_world[2], view_world[6], view_world[10], view_world[14]};
+@@ -7490,6 +7511,20 @@ void VulkanRenderer::Impl::record_draw_for_replay(const DrawCall &call, bool lit
+     }
+     ++frame.groups.back().draws;
+     frame.summaries.push_back(interpolation::summarize(call));
++    static const bool no_aspect_fill = portablekit::env_set("NO_ASPECT_FILL");
++    if (portablekit::game().renderer_aspect_fill && !no_aspect_fill && aspect == settings::Aspect::Fill &&
++        !call.through && !call.clear_mode && !interpolation::is_orthographic(call.projection) &&
++        target_extent.height != 0u) {
++        const float psp_aspect = static_cast<float>(kPspWidth) / static_cast<float>(kPspHeight);
++        const float target_aspect =
++            static_cast<float>(target_extent.width) / static_cast<float>(target_extent.height);
++        const float scale_x = psp_aspect / target_aspect;
++        auto &proj = frame.summaries.back().projection;
++        proj[0] *= scale_x;
++        proj[4] *= scale_x;
++        proj[8] *= scale_x;
++        proj[12] *= scale_x;
++    }
+     frame.group_of.push_back(static_cast<std::uint32_t>(frame.groups.size() - 1u));
+     frame.skinned_of.push_back(skinned);
+     if (skinned != kNone && skinned < frame.skinned.size()) {
+diff --git a/host/profile.hpp b/host/profile.hpp
+index 85975f7..0f6b2ab 100644
+--- a/host/profile.hpp
++++ b/host/profile.hpp
+@@ -334,6 +334,9 @@ struct GameProfile {
+     // where it keeps its projection. Null: the game draws only the PSP's
+     // 480:272, and the renderer does not offer to widen it.
+     void (*view_aspect_frame)(psprecomp::Runtime &, float aspect) = nullptr;
++    // Scale perspective projections' X axis in the renderer from PSP's 480:272
++    // to the target aspect ratio when Aspect::Fill is active.
++    bool renderer_aspect_fill = false;
+     // The profile reads settings::current().fov_percent and adjusts its own
+     // projection and culling. False keeps this setting out of the menu.
+     bool adjustable_fov = false;
