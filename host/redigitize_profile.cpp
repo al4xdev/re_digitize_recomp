@@ -34,6 +34,10 @@ constexpr SaveFolder kSaveFolders[] = {
     {"NPJH50588INS", "Install data", false},
 };
 
+constexpr TriggerProfile kTriggerProfiles[] = {
+    {"unassigned", "Unassigned (L / R on bumpers only)", 0u, 0u},
+};
+
 constexpr std::uint64_t kCodeUnitHashes[] = {
 #include "code_unit_hashes.inc"
 };
@@ -169,6 +173,9 @@ const GameProfile &game() {
         .save_folders = kSaveFolders,
 
         .adhoc_product_code = "NPJH50588",
+
+        .trigger_profiles = kTriggerProfiles,
+        .trigger_profiles_note = "Unassigned: leaves LT and RT free so only LB and RB press L and R.",
 
         .patch_loaded_image = &init_strings,
 

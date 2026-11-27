@@ -1,0 +1,19 @@
+Handle PSP GE texture function 4 (GU_TFX_ADD) in ge.frag instead of
+falling through to replace.
+
+When TCC is RGB-only, texel.a is already forced to 1.0 above, so
+color.a * texel.a preserves the fragment alpha in both TCC modes.
+
+diff --git a/host/gpu/shaders/ge.frag b/host/gpu/shaders/ge.frag
+index 44c7a23..81d11ce 100644
+--- a/host/gpu/shaders/ge.frag
++++ b/host/gpu/shaders/ge.frag
+@@ -91,6 +91,8 @@ void main() {
+             color = vec4(mix(color.rgb, texel.rgb, texel.a), color.a);
+         } else if (function == 2) {   // blend
+             color = vec4(mix(color.rgb, texel.rgb, texel.rgb), color.a * texel.a);
++        } else if (function == 4) {   // add
++            color = vec4(min(color.rgb + texel.rgb, vec3(1.0)), color.a * texel.a);
+         } else {                      // replace and everything else
+             color = rgb_only ? vec4(texel.rgb, color.a) : texel;
+         }
