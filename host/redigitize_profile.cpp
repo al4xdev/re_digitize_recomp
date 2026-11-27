@@ -7,6 +7,7 @@
 // offset 0xD0 of EBOOT.BIN.
 
 #include "app_paths.hpp"
+#include "camera_driver.hpp"
 #include "gpu/frame_interpolation.hpp"
 #include "install/user_data.hpp"
 #include "profile.hpp"
@@ -85,7 +86,7 @@ constexpr DiscPatch kDiscPatches[] = {
     },
 };
 
-void init_strings(psprecomp::Runtime &, const psprecomp::Elf32Image &) {
+void init_strings() {
     auto &store = redigitize::strings();
     store.clear();
     const char *lang_env = portablekit::env("LANG");
@@ -133,6 +134,11 @@ void init_strings(psprecomp::Runtime &, const psprecomp::Elf32Image &) {
         if (store.alias_count() > 0u) std::cout << "; aliases: " << store.alias_count();
         std::cout << "\n";
     }
+}
+
+void patch_loaded_image(psprecomp::Runtime &runtime, const psprecomp::Elf32Image &) {
+    init_strings();
+    redigitize::install_camera_hooks(runtime);
 }
 
 } // namespace
@@ -183,7 +189,8 @@ const GameProfile &game() {
 
         .trigger_profiles = kTriggerProfiles,
         .trigger_profiles_note = "Unassigned: leaves LT and RT free so only LB and RB press L and R.",
-        .patch_loaded_image = &init_strings,
+        .patch_loaded_image = &patch_loaded_image,
+        .camera = &redigitize::camera_driver(),
         .renderer_aspect_fill = true,
         .interpolation_thresholds = &kInterpolationThresholds,
 
