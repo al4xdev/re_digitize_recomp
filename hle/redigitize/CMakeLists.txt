@@ -10,6 +10,7 @@ portablekit_add_hle_extension(redigitize
         system_fillins.cpp
         savedata_secure.cpp
         gamedata_install.cpp
+        psmf_player.cpp
         pad_script.cpp
     # The save store's headers reach past the stable interface (host/ is already
     # on the path); tiny_aes is one of their includes.
