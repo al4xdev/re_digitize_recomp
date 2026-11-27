@@ -12,7 +12,7 @@ add_subdirectory(hle/redigitize)
 
 portablekit_add_game(ReDigitizeNative
     PROFILE_DIR "${CMAKE_CURRENT_SOURCE_DIR}"
-    SOURCES host/redigitize_profile.cpp host/strings.cpp host/camera_driver.cpp host/gameplay_mods.cpp)
+    SOURCES host/redigitize_profile.cpp host/strings.cpp host/camera_driver.cpp host/gameplay_mods.cpp host/anime_mode.cpp)
 
 enable_testing()
 
@@ -23,6 +23,14 @@ target_compile_features(redigitize_strings_tests PRIVATE cxx_std_20)
 target_include_directories(redigitize_strings_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/host")
 set_target_properties(redigitize_strings_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 add_test(NAME redigitize_strings_tests COMMAND redigitize_strings_tests)
+
+add_executable(redigitize_anime_mode_tests
+    tests/anime_mode_tests.cpp
+    host/anime_mode.cpp)
+target_compile_features(redigitize_anime_mode_tests PRIVATE cxx_std_20)
+target_include_directories(redigitize_anime_mode_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/host")
+set_target_properties(redigitize_anime_mode_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+add_test(NAME redigitize_anime_mode_tests COMMAND redigitize_anime_mode_tests)
 
 add_custom_command(TARGET ReDigitizeNative POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ReDigitizeNative>/patches"
