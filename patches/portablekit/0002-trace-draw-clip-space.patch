@@ -1,0 +1,89 @@
+Add clip-space diagnostics and a draw filter to the Vulkan renderer
+
+A debugging aid for missing geometry, not a fix. With <prefix>_DUMP_FRAME=N
+the per-draw line is followed by two more: where the draw's vertices land
+after world * view * projection (how many have w <= 0, the range of the
+normalised depth and of x and y over the vertices in front of the camera, how
+many leave the depth range), the average and extent of the vertex colours, and
+the lighting, texture function, CLUT and viewport state the draw runs with.
+
+<prefix>_SKIP_DRAWS=a-b leaves out the 3D draws a..b of every frame, and
+<prefix>_ONLY_DRAWS=a-b keeps only them, counted in the order the
+DUMP_FRAME lines list them. Together they find which draw of a frame paints
+(or fails to paint) a given part of the picture by taking a screenshot of each
+half.
+
+Apply from portablekit/ with: git apply ../patches/portablekit/0002-trace-draw-clip-space.patch
+
+--- a/host/gpu/vulkan_renderer.cpp
++++ b/host/gpu/vulkan_renderer.cpp
+@@ -6268,6 +6268,19 @@
+         ++draws_now;
+     }
+     const bool dump_this = impl.frames == dump_frame || dump_left > 0u;
++    {
++        // scratch: REDIGITIZE_SKIP_DRAWS=a-b skips draws a..b (3d, per-frame index) from every frame; ONLY_DRAWS=a-b keeps only them
++        static const char *skip_text = portablekit::env("SKIP_DRAWS");
++        static const char *only_text = portablekit::env("ONLY_DRAWS");
++        static std::uint64_t idx_frame = ~0ull; static unsigned idx = 0;
++        if (impl.frames != idx_frame) { idx_frame = impl.frames; idx = 0; }
++        if (!call.clear_mode && !call.through && (skip_text || only_text)) {
++            unsigned a = 0, b = 0;
++            const unsigned i = idx++;
++            if (skip_text && std::sscanf(skip_text, "%u-%u", &a, &b) == 2 && i >= a && i <= b) return;
++            if (only_text && std::sscanf(only_text, "%u-%u", &a, &b) == 2 && (i < a || i > b)) return;
++        }
++    }
+     if (dump_this)
+         std::printf("[draw] fb %08x %s prim %d n %zu type %08x tex %08x %ux%u fmt %d blend %d %u/%u eq %u fix %06x/%06x "
+                     "depth %d%d f%u alpha %d f%u ref %u cull %d light %d mat %08x at %.0f %.0f %.0f verts %08x\n",
+@@ -6286,6 +6299,49 @@
+             std::printf("[draw]   v %.1f %.1f %.1f uv %.3f %.3f colour %08x\n", static_cast<double>(v.position[0]),
+                         static_cast<double>(v.position[1]), static_cast<double>(v.position[2]),
+                         static_cast<double>(v.texcoord[0]), static_cast<double>(v.texcoord[1]), v.color);
++    if (dump_this && !call.through && !call.clear_mode && !call.vertices.empty()) {
++        // scratch diagnostics: lighting, texture function, CLUT and where the vertices land in clip space
++        const auto wvp = multiply(call.projection, multiply(call.view, call.world));
++        float zmin = 1e30f, zmax = -1e30f, wmin = 1e30f, wmax = -1e30f, rmin = 1e30f, rmax = -1e30f;
++        std::size_t behind = 0, outside = 0;
++        float ymin = 1e30f, ymax = -1e30f; double sr = 0, sg = 0, sb = 0; unsigned amin = 255, amax = 0;
++        for (const Vertex &v : call.vertices) {
++            sr += v.color & 0xFFu; sg += (v.color >> 8) & 0xFFu; sb += (v.color >> 16) & 0xFFu;
++            amin = std::min<unsigned>(amin, v.color >> 24); amax = std::max<unsigned>(amax, v.color >> 24);
++            float c[4];
++            for (int i = 0; i < 4; ++i)
++                c[i] = wvp[0 + i] * v.position[0] + wvp[4 + i] * v.position[1] + wvp[8 + i] * v.position[2] + wvp[12 + i];
++            if (c[3] <= 0.0f) ++behind;
++            else {
++                const float zn = c[2] / c[3];
++                if (zn < -1.0f || zn > 1.0f) ++outside;
++                zmin = std::min(zmin, zn); zmax = std::max(zmax, zn);
++                rmin = std::min(rmin, c[0] / c[3]); rmax = std::max(rmax, c[0] / c[3]);
++                ymin = std::min(ymin, c[1] / c[3]); ymax = std::max(ymax, c[1] / c[3]);
++            }
++            wmin = std::min(wmin, c[3]); wmax = std::max(wmax, c[3]);
++        }
++        const double nv = static_cast<double>(call.vertices.size());
++        std::printf("[diag2]   yndc(front) %.2f..%.2f avgrgb %.0f %.0f %.0f alpha %u..%u\n", static_cast<double>(ymin), static_cast<double>(ymax), sr / nv, sg / nv, sb / nv, amin, amax);
++        const Vertex &v0 = call.vertices[0];
++        std::printf("[diag]   verts %zu w %.2f..%.2f behind %zu zndc %.3f..%.3f outside %zu xndc %.2f..%.2f | v0 col %08x uv %.2f %.2f pos %.1f %.1f %.1f | "
++                    "light en %d upd %u emis %06x amb %06x/%02x matdiff %06x mode %u lights %d%d%d%d | tex en %d fn %u tcc %d clutfmt %u clut %08x shift %u mask %02x off %u wrap %u%u filt %u%u uvscale %.3f %.3f | "
++                    "vp zs %.0f zo %.0f minz %u maxz %u clip fb %d\n",
++                    call.vertices.size(), static_cast<double>(wmin), static_cast<double>(wmax), behind,
++                    static_cast<double>(zmin), static_cast<double>(zmax), outside, static_cast<double>(rmin), static_cast<double>(rmax),
++                    v0.color, static_cast<double>(v0.texcoord[0]), static_cast<double>(v0.texcoord[1]),
++                    static_cast<double>(v0.position[0]), static_cast<double>(v0.position[1]), static_cast<double>(v0.position[2]),
++                    call.lighting_enabled ? 1 : 0, call.lighting.material_update, call.lighting.material_emissive,
++                    call.lighting.ambient_color, call.lighting.ambient_alpha, call.lighting.material_diffuse, call.lighting.mode,
++                    call.lighting.lights[0].enabled ? 1 : 0, call.lighting.lights[1].enabled ? 1 : 0,
++                    call.lighting.lights[2].enabled ? 1 : 0, call.lighting.lights[3].enabled ? 1 : 0,
++                    call.texture.enabled ? 1 : 0, call.texture.function, call.texture.alpha_from_texture ? 1 : 0,
++                    call.texture.clut_format, call.texture.clut_address, call.texture.clut_shift, call.texture.clut_mask,
++                    call.texture.clut_offset, call.texture.wrap_s, call.texture.wrap_t, call.texture.min_filter,
++                    call.texture.mag_filter, static_cast<double>(call.texture.scale_u), static_cast<double>(call.texture.scale_v),
++                    static_cast<double>(call.viewport.z_scale), static_cast<double>(call.viewport.z_offset),
++                    call.depth.range_near, call.depth.range_far, 0);
++    }
+     // <prefix>_TRACE_SPRITES=N: every through-mode sprite of frame N, with the
+     // texture state it samples, to find the tiles a 2D screen is built from.
+     static const std::uint64_t trace_sprites_frame = [] {
