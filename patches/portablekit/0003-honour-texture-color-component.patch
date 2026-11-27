@@ -1,0 +1,53 @@
+diff --git a/host/gpu/shaders/ge.frag b/host/gpu/shaders/ge.frag
+index 2122523..44c7a23 100644
+--- a/host/gpu/shaders/ge.frag
++++ b/host/gpu/shaders/ge.frag
+@@ -19,7 +19,8 @@ layout(push_constant) uniform Push {
+     mat4 transform;
+     vec4 viewport;
+     // x: texture flags (framebuffer_texture_flags on the host), y: texture
+-    // function (+256 palette filtering), z: alpha reference, w: alpha function.
++    // function (+256 palette filtering, +512 RGB-only TCC), z: alpha reference,
++    // w: alpha function.
+     vec4 texture_params;
+     vec4 uv_transform;
+     vec4 view_z;
+@@ -80,6 +81,9 @@ void main() {
+         } else {
+             texel = texture(guest_texture, uv);
+         }
++        // +512: TCC is RGB, so the texture's alpha takes no part.
++        bool rgb_only = (function & 512) != 0;
++        if (rgb_only) texel.a = 1.0;
+         function &= 255;
+         if (function == 0) {          // modulate
+             color *= texel;
+@@ -88,7 +92,7 @@ void main() {
+         } else if (function == 2) {   // blend
+             color = vec4(mix(color.rgb, texel.rgb, texel.rgb), color.a * texel.a);
+         } else {                      // replace and everything else
+-            color = texel;
++            color = rgb_only ? vec4(texel.rgb, color.a) : texel;
+         }
+     }
+ 
+diff --git a/host/gpu/vulkan_renderer.cpp b/host/gpu/vulkan_renderer.cpp
+index a349af4..5964f1c 100644
+--- a/host/gpu/vulkan_renderer.cpp
++++ b/host/gpu/vulkan_renderer.cpp
+@@ -6900,10 +6900,14 @@ void VulkanRenderer::submit(const DrawCall &call, const GuestMemory &memory) {
+     // (bits 1 and 2 of texture_params.x) to the texture's edge texels.
+     // <prefix>_NO_TEXTURE_CLAMP repeats every texture, as before.
+     static const bool no_texture_clamp = portablekit::env("NO_TEXTURE_CLAMP") != nullptr;
++    // TCC: with RGB only (bit clear) the texture's alpha is ignored and the
++    // fragment keeps the primitive's. <prefix>_NO_TCC uses texture alpha as before.
++    static const bool no_tcc = portablekit::env("NO_TCC") != nullptr;
+     const float wrap_flags = no_texture_clamp ? 0.0f
+                                               : (call.texture.wrap_s != 0u ? 2.0f : 0.0f) +
+                                                     (call.texture.wrap_t != 0u ? 4.0f : 0.0f);
+-    push.texture_params = {call.texture.enabled ? 1.0f + wrap_flags : 0.0f, static_cast<float>(call.texture.function),
++    push.texture_params = {call.texture.enabled ? 1.0f + wrap_flags : 0.0f,
++                           static_cast<float>(call.texture.function + (call.texture.alpha_from_texture || no_tcc ? 0u : 512u)),
+                            static_cast<float>(call.alpha_test.enabled ? call.alpha_test.reference : 0u),
+                            static_cast<float>(call.alpha_test.enabled ? call.alpha_test.function : 0u)};
+     // Through-mode texture coordinates are in texels, transformed ones in [0,1].
