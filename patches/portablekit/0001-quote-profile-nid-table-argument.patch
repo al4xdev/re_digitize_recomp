@@ -1,0 +1,20 @@
+A profile's config/nids.csv breaks the build: the NID-table command passes the
+list of CSV files as one "|"-separated argument, and without VERBATIM CMake
+leaves the "|" unquoted in the generated build rule, so the shell reads it as
+a pipe and tries to run the profile's CSV file ("Permission denied"). Quote the
+command.
+
+Apply from the portablekit/ directory: git apply ../patches/portablekit/0001-quote-profile-nid-table-argument.patch
+
+--- a/cmake/PortableKit.cmake
++++ b/cmake/PortableKit.cmake
+@@ -483,7 +483,8 @@
+         COMMAND ${CMAKE_COMMAND} "-DINPUT=${nids_input}" -DOUTPUT=${nids_inc}
+                 -P "${PORTABLEKIT_ROOT}/tools/embed_nids.cmake"
+         DEPENDS ${nids_csv} "${PORTABLEKIT_ROOT}/tools/embed_nids.cmake"
+-        COMMENT "Embedding the NID table")
++        COMMENT "Embedding the NID table"
++        VERBATIM)
+     target_sources(${target} PRIVATE "${nids_inc}")
+     target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated_nids")
+ 
