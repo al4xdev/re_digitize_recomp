@@ -35,6 +35,26 @@ std::uint32_t AnimeModeState::lifespan_drain_quarters(std::uint8_t active_stage)
     return 2u;
 }
 
+EvolutionCost AnimeModeState::evolution_cost_for_stage(std::uint8_t target_stage) {
+    if (target_stage == 4u) return EvolutionCost{8u, 1800u};
+    if (target_stage == 5u) return EvolutionCost{15u, 3600u};
+    if (target_stage == 6u) return EvolutionCost{24u, 5400u};
+    return EvolutionCost{0u, 0u};
+}
+
+std::uint32_t AnimeModeState::scale_current_resource(std::uint32_t cur, std::uint32_t old_max,
+                                                     std::uint32_t new_max) {
+    if (cur == 0u || new_max == 0u) return 0u;
+    if (old_max == 0u) return std::min(cur, new_max);
+    const std::uint64_t scaled = (static_cast<std::uint64_t>(cur) * new_max) / old_max;
+    return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(scaled, 1u, new_max));
+}
+
+bool AnimeModeState::should_auto_revert(std::uint8_t active_stage, std::uint32_t cur_hp,
+                                        std::uint8_t tiredness) {
+    return active_stage > 3u && (cur_hp == 0u || tiredness >= 95u);
+}
+
 std::uint32_t AnimeModeState::compute_lifespan_refund(std::uint32_t delta, std::uint8_t active_stage) {
     if (delta == 0u) return 0u;
     const std::uint32_t quarters = lifespan_drain_quarters(active_stage);
@@ -126,6 +146,16 @@ void AnimeModeState::on_evolution(std::uint32_t old_species, std::uint8_t old_st
     }
 }
 
+void AnimeModeState::set_active_form(std::uint32_t species_id, std::uint8_t stage) {
+    if (species_id == 0u) return;
+    active_species_ = species_id;
+    active_stage_ = stage;
+    current_bonus_ = bonus_for_species(species_id);
+    if (stage > max_unlocked_stage_) {
+        max_unlocked_stage_ = stage;
+    }
+}
+
 StatDelta AnimeModeState::bonus_for_species(std::uint32_t species_id) const {
     for (const UnlockedForm &f : unlocked_forms_) {
         if (f.species_id == species_id) return f.bonus_from_rookie;
@@ -150,6 +180,10 @@ PartnerStats AnimeModeState::compute_form_stats(const PartnerStats &current, std
 bool AnimeModeState::can_trigger_evolution(std::uint8_t tiredness, bool hungry,
                                            std::uint32_t now_seconds) const {
     return !hungry && tiredness < 80u && now_seconds >= revert_cooldown_until_;
+}
+
+std::uint32_t AnimeModeState::cooldown_remaining(std::uint32_t now_seconds) const {
+    return now_seconds < revert_cooldown_until_ ? (revert_cooldown_until_ - now_seconds) : 0u;
 }
 
 void AnimeModeState::mark_reverted(std::uint32_t now_seconds, std::uint32_t cooldown_seconds) {

@@ -91,7 +91,55 @@ void test_cooldown_and_care_guards() {
 
     state.mark_reverted(1000u, 1800u);
     assert(!state.can_trigger_evolution(10u, false, 1500u));
+    assert(state.cooldown_remaining(1500u) == 1300u);
     assert(state.can_trigger_evolution(10u, false, 2800u));
+    assert(state.cooldown_remaining(2800u) == 0u);
+}
+
+void test_phase_c_helpers_and_round_trip() {
+    const auto c4 = redigitize::AnimeModeState::evolution_cost_for_stage(4u);
+    const auto c5 = redigitize::AnimeModeState::evolution_cost_for_stage(5u);
+    const auto c6 = redigitize::AnimeModeState::evolution_cost_for_stage(6u);
+    const auto c3 = redigitize::AnimeModeState::evolution_cost_for_stage(3u);
+    assert(c4.tiredness_add == 8u && c4.hunger_drain == 1800u);
+    assert(c5.tiredness_add == 15u && c5.hunger_drain == 3600u);
+    assert(c6.tiredness_add == 24u && c6.hunger_drain == 5400u);
+    assert(c3.tiredness_add == 0u && c3.hunger_drain == 0u);
+
+    assert(redigitize::AnimeModeState::scale_current_resource(0u, 1000u, 2000u) == 0u);
+    assert(redigitize::AnimeModeState::scale_current_resource(500u, 1000u, 2000u) == 1000u);
+    assert(redigitize::AnimeModeState::scale_current_resource(1000u, 2000u, 1000u) == 500u);
+    assert(redigitize::AnimeModeState::scale_current_resource(1u, 10000u, 100u) == 1u);
+    assert(redigitize::AnimeModeState::scale_current_resource(2500u, 1000u, 2000u) == 2000u);
+
+    assert(!redigitize::AnimeModeState::should_auto_revert(3u, 0u, 100u));
+    assert(redigitize::AnimeModeState::should_auto_revert(4u, 0u, 10u));
+    assert(redigitize::AnimeModeState::should_auto_revert(5u, 500u, 95u));
+    assert(!redigitize::AnimeModeState::should_auto_revert(5u, 500u, 94u));
+
+    redigitize::AnimeModeState state;
+    const redigitize::PartnerStats rookie{1000, 800, 100, 90, 80, 70};
+    const redigitize::PartnerStats champ{1500, 1100, 150, 130, 110, 95};
+    const redigitize::PartnerStats ult{2200, 1600, 220, 190, 160, 140};
+
+    state.on_partner_observed(10u, 3u);
+    state.on_evolution(10u, 3u, 20u, 4u, rookie, champ);
+    state.on_evolution(20u, 4u, 30u, 5u, champ, ult);
+
+    const redigitize::PartnerStats reverted = state.compute_form_stats(ult, 30u, 10u);
+    state.set_active_form(10u, 3u);
+    assert(state.active_species() == 10u);
+    assert(state.active_stage() == 3u);
+    assert(state.unlocked_forms().size() == 3u);
+    assert(reverted.max_hp == rookie.max_hp);
+    assert(reverted.offense == rookie.offense);
+
+    const redigitize::PartnerStats to_champ = state.compute_form_stats(reverted, 10u, 20u);
+    state.set_active_form(20u, 4u);
+    assert(state.active_species() == 20u);
+    assert(state.active_stage() == 4u);
+    assert(to_champ.max_hp == champ.max_hp);
+    assert(to_champ.offense == champ.offense);
 }
 
 } // namespace
@@ -101,5 +149,6 @@ int main() {
     test_max_stage_hunger_scaling();
     test_stat_bonus_revert_and_rebirth();
     test_cooldown_and_care_guards();
+    test_phase_c_helpers_and_round_trip();
     return 0;
 }

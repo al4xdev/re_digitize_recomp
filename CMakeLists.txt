@@ -12,7 +12,7 @@ add_subdirectory(hle/redigitize)
 
 portablekit_add_game(ReDigitizeNative
     PROFILE_DIR "${CMAKE_CURRENT_SOURCE_DIR}"
-    SOURCES host/redigitize_profile.cpp host/strings.cpp host/camera_driver.cpp host/gameplay_mods.cpp host/anime_mode.cpp)
+    SOURCES host/redigitize_profile.cpp host/strings.cpp host/camera_driver.cpp host/gameplay_mods.cpp host/anime_mode.cpp host/anime_overlay.cpp)
 
 enable_testing()
 
