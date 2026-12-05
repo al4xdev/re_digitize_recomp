@@ -87,7 +87,7 @@ jobs:
           mkdir -p "stage/${pkg}/lib" dist
           cp -a out/bin/* "stage/${pkg}/"
           cp -a deps/sdl3-install/lib/libSDL3.so* "stage/${pkg}/lib/"
-          cp LICENSE CREDITS.md README.md "stage/${pkg}/"
+          cp LICENSE CREDITS.md README.md recomplauncher.json "stage/${pkg}/"
           cp packaging/THIRD_PARTY_NOTICES.md "stage/${pkg}/THIRD_PARTY_NOTICES.md"
           tar -C stage -czf "dist/${pkg}.tar.gz" "${pkg}"
           (cd dist && sha256sum "${pkg}.tar.gz" > SHA256SUMS-linux)
@@ -165,7 +165,7 @@ jobs:
           mkdir -p "stage/${pkg}" dist
           cp -r out/bin/Release/* "stage/${pkg}/"
           rm -f "stage/${pkg}/"*.pdb "stage/${pkg}/"*.exp "stage/${pkg}/"*.lib
-          cp LICENSE CREDITS.md README.md "stage/${pkg}/"
+          cp LICENSE CREDITS.md README.md recomplauncher.json "stage/${pkg}/"
           cp packaging/THIRD_PARTY_NOTICES.md "stage/${pkg}/THIRD_PARTY_NOTICES.md"
           (cd stage && 7z a -tzip "../dist/${pkg}.zip" "${pkg}")
           (cd dist && sha256sum "${pkg}.zip" > SHA256SUMS-windows)

@@ -9,7 +9,14 @@
     "check": {
       "iso9660": "NPJH-50588",
       "ids": ["NPJH-50588", "NPJH50588"]
-    }
+    },
+    "dumps": [
+      {
+        "name": "Japan",
+        "size": 1060044800,
+        "crc32": "4f15a275"
+      }
+    ]
   },
   "start": {
     "program": ["ReDigitizeNative.exe", "redigitize-native", "ReDigitizeNative"]
