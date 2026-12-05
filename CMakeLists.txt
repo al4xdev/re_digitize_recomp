@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ReDigitize VERSION 0.1.0 LANGUAGES CXX)
+project(ReDigitize VERSION 0.2.0 LANGUAGES CXX)
 
 # PortableKit brings the recompiler, the runtime and the system layer, and
 # defines portablekit_add_game(). The submodule tracks the zexk fork's "mgs"

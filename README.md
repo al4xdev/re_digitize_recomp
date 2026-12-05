@@ -2,6 +2,8 @@
 
 Native port of *Digimon World Re:Digitize* (PSP, Japanese release `NPJH-50588`) via static recompilation with [PortableKit](https://github.com/zexk/PortableKit).
 
+> **Early Testing Build:** This port is currently in an early testing stage and has not been thoroughly playtested yet. Bugs, visual glitches, and incomplete platform coverage are expected — see [docs/MISSING.md](docs/MISSING.md) for current status and known gaps.
+
 ## Legal Notice
 
 This repository contains **no copyrighted game assets, executables, or extracted game text**. You must supply your own clean copy of the Japanese PSP ISO (`NPJH-50588`).
