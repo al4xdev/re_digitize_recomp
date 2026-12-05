@@ -1,7 +1,6 @@
 #include "camera_driver.hpp"
 
 #include "camera/camera_input.hpp"
-#include "gameplay_mods.hpp"
 #include "profile.hpp"
 #include "psprecomp/common.hpp"
 #include "psprecomp/runtime.hpp"
@@ -52,7 +51,6 @@ void camera_input_wrapper(psprecomp::CorpusRuntime &runtime, psprecomp::Allegrex
 }
 
 void camera_frame(psprecomp::Runtime &runtime) {
-    redigitize::tick_anime_mode(runtime);
     ++g_frame;
     if (portablekit::env_set("NO_ANALOG_CAMERA") || g_camera_addr == 0u || (g_frame - g_seen_frame) > 2u) {
         g_driving = false;

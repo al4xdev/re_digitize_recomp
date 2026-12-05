@@ -49,7 +49,6 @@ Once installed, launch `./out/bin/ReDigitizeNative`.
 | Trigger profile (`unassigned` frees LT/RT) | Configurable | `REDIGITIZE_PAD_TRIGGERS=unassigned` |
 | Battle AI reduced hesitation/wait | Enabled | `REDIGITIZE_NO_SMART_AI=1` |
 | Stage-scaled Digimon lifespan (4x Rookie, 2x Champion, 1.33x Ultimate, 1x Mega) | Enabled | `REDIGITIZE_NO_STAGE_LIFESPAN=1` / `REDIGITIZE_NO_DOUBLE_LIFESPAN=1` |
-| Anime Mode overlay (`LT`/`F1` Quick Care, `RT`/`F2` On-Demand Digivolve) | Enabled | `REDIGITIZE_NO_ANIME_MODE=1` |
 | 3x faster dialogue text speed | Enabled | `REDIGITIZE_NO_FAST_TEXT=1` |
 | Gradual analog walk/run + X sprint | Enabled | `REDIGITIZE_NO_ANALOG_RUN=1` |
 | Multi-language string store | `en,ja` fallback | `REDIGITIZE_LANG`, `REDIGITIZE_STRINGS_DIR` |
