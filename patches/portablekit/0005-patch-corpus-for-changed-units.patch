@@ -22,7 +22,7 @@ diff --git a/cmake/PortableKit.cmake b/cmake/PortableKit.cmake
 index 5ecccdc..53b35ff 100644
 --- a/cmake/PortableKit.cmake
 +++ b/cmake/PortableKit.cmake
-@@ -488,6 +488,80 @@ inline constexpr const char *kBuildLabel = \"${PORTABLEKIT_BUILD_LABEL}\";
+@@ -488,6 +488,81 @@ inline constexpr const char *kBuildLabel = \"${PORTABLEKIT_BUILD_LABEL}\";
      target_sources(${target} PRIVATE "${nids_inc}")
      target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated_nids")
  
@@ -98,6 +98,7 @@ index 5ecccdc..53b35ff 100644
 +}
 +")
 +    target_sources(${target} PRIVATE "${patch_corpora_cpp}")
++    target_compile_definitions(${target} PRIVATE PORTABLEKIT_HAS_PATCH_CORPORA=1)
 +    set_source_files_properties("${patch_corpora_cpp}" PROPERTIES INCLUDE_DIRECTORIES "${PORTABLEKIT_ROOT}/host;${PORTABLEKIT_ROOT}/include")
 +
      # A release build runs from wherever it is unpacked: it has no fallback to
@@ -249,13 +250,15 @@ index 1ae58f3..f1b16cc 100644
  #include "psprecomp/runtime.hpp"
  
  namespace psprecomp {
-@@ -7,3 +8,9 @@ namespace psprecomp {
+@@ -7,3 +8,11 @@ namespace psprecomp {
  void register_generated_functions(CorpusRuntime &) {}
  
  } // namespace psprecomp
 +
++#ifndef PORTABLEKIT_HAS_PATCH_CORPORA
 +namespace portablekit {
 +
 +std::span<const PatchCorpus> patch_corpora() { return {}; }
 +
 +} // namespace portablekit
++#endif
