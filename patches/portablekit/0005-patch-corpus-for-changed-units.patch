@@ -98,7 +98,7 @@ index 5ecccdc..53b35ff 100644
 +}
 +")
 +    target_sources(${target} PRIVATE "${patch_corpora_cpp}")
-+    target_compile_definitions(${target} PRIVATE PORTABLEKIT_HAS_PATCH_CORPORA=1)
++    target_compile_definitions(${target}_generated PRIVATE PORTABLEKIT_HAS_PATCH_CORPORA=1)
 +    set_source_files_properties("${patch_corpora_cpp}" PROPERTIES INCLUDE_DIRECTORIES "${PORTABLEKIT_ROOT}/host;${PORTABLEKIT_ROOT}/include")
 +
      # A release build runs from wherever it is unpacked: it has no fallback to
