@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.al4xdev.ReDigitizeNative</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>ReDigitizeNative</name>
+  <summary>Native port of Digimon World Re:Digitize</summary>
+  <developer id="io.github.al4xdev">
+    <name>al4xdev</name>
+  </developer>
+  <description>
+    <p>
+      ReDigitizeNative is a native port of Digimon World Re:Digitize for the
+      PSP, made by static recompilation on PortableKit: the game's PSP code is
+      translated ahead of time into native code and runs on a reimplementation
+      of the PSP system software, with Vulkan graphics, gamepad support and
+      PSP-compatible saves.
+    </p>
+    <p>
+      ReDigitizeNative does not include any game assets or original game files.
+      You must provide your own legally obtained copy of Digimon World
+      Re:Digitize (NPJH-50588): the first start checks that copy, accepts only
+      that release, and sets the game up from it (optionally applying the
+      Operation Decoded English translation patch).
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.al4xdev.ReDigitizeNative.desktop</launchable>
+  <url type="homepage">https://github.com/al4xdev/re_digitize_recomp</url>
+  <url type="bugtracker">https://github.com/al4xdev/re_digitize_recomp/issues</url>
+  <categories>
+    <category>Game</category>
+  </categories>
+  <supports>
+    <control>gamepad</control>
+    <control>keyboard</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

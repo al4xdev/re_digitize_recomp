@@ -1,0 +1,288 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v0.1.0)
+        required: true
+        type: string
+      draft:
+        description: Create as draft release
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    name: Tests (ci.yml)
+    uses: ./.github/workflows/ci.yml
+
+  linux:
+    name: Linux (x86_64)
+    needs: tests
+    if: ${{ !cancelled() && needs.tests.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Apply PortableKit patches
+        run: bash scripts/apply_patches.sh
+
+      - name: Build Linux release tarball
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          ver="${VERSION#v}"
+          bash portablekit/scripts/release_linux.sh --game . --version "$ver" --no-flatpak --jobs 2
+          mkdir -p dist
+          cp out/release-linux/dist/*.tar.gz dist/
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS-linux)
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: redigitize-linux
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS-linux
+          if-no-files-found: error
+          retention-days: 30
+
+  windows:
+    name: Windows (x86_64)
+    needs: tests
+    if: ${{ !cancelled() && needs.tests.result == 'success' }}
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Apply PortableKit patches
+        shell: bash
+        run: bash scripts/apply_patches.sh
+
+      - name: Build pinned SDL3
+        shell: bash
+        run: |
+          set -euo pipefail
+          source portablekit/packaging/sources.sh
+          mkdir -p deps
+          curl -fsSL "$SDL3_URL" -o deps/sdl3.tar.gz
+          echo "$SDL3_SHA256  deps/sdl3.tar.gz" | sha256sum -c -
+          tar -xzf deps/sdl3.tar.gz -C deps
+          cmake -S "deps/SDL3-${SDL3_VERSION}" -B deps/sdl3-build -G "Visual Studio 17 2022" -A x64 \
+            -DCMAKE_INSTALL_PREFIX="$PWD/deps/sdl3-install" \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          cmake --build deps/sdl3-build --config Release --parallel 4
+          cmake --install deps/sdl3-build --config Release
+
+      - name: Configure and build ReDigitizeNative
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B out -G "Visual Studio 17 2022" -A x64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPSPRECOMP_CCACHE=OFF \
+            -DPORTABLEKIT_RELEASE=ON \
+            -DPORTABLEKIT_FFMPEG=bundled \
+            -DPORTABLEKIT_FFMPEG_WINDOWS_PREBUILT=ON \
+            -DSDL3_DIR="$PWD/deps/sdl3-install/cmake"
+          cmake --build out --config Release --parallel 2
+
+      - name: Package Windows zip
+        shell: bash
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          ver="${VERSION#v}"
+          pkg="redigitize-native-${ver}-windows-x86_64"
+          mkdir -p "stage/${pkg}" dist
+          cp -r out/bin/Release/* "stage/${pkg}/"
+          rm -f "stage/${pkg}/"*.pdb "stage/${pkg}/"*.exp "stage/${pkg}/"*.lib
+          cp LICENSE CREDITS.md README.md "stage/${pkg}/"
+          cp packaging/THIRD_PARTY_NOTICES.md "stage/${pkg}/THIRD_PARTY_NOTICES.md"
+          (cd stage && 7z a -tzip "../dist/${pkg}.zip" "${pkg}")
+          (cd dist && sha256sum "${pkg}.zip" > SHA256SUMS-windows)
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: redigitize-windows
+          path: |
+            dist/*-windows-x86_64.zip
+            dist/SHA256SUMS-windows
+          if-no-files-found: error
+          retention-days: 30
+
+  android:
+    name: Android APK (arm64-v8a)
+    needs: tests
+    if: ${{ !cancelled() && needs.tests.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Apply PortableKit patches
+        run: bash scripts/apply_patches.sh
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build zip unzip curl
+
+      - name: Build pinned SDL3 and fetch CJK font
+        run: |
+          set -euo pipefail
+          source portablekit/packaging/sources.sh
+          ndk="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}"
+          echo "ANDROID_NDK=$ndk" >> "$GITHUB_ENV"
+          mkdir -p deps/fonts
+          curl -fsSL "$SDL3_URL" -o deps/sdl3.tar.gz
+          echo "$SDL3_SHA256  deps/sdl3.tar.gz" | sha256sum -c -
+          tar -xzf deps/sdl3.tar.gz -C deps
+          curl -fsSL "$NOTO_CJK_URL" -o deps/fonts/NotoSansCJKjp-Regular.otf
+          echo "$NOTO_CJK_SHA256  deps/fonts/NotoSansCJKjp-Regular.otf" | sha256sum -c -
+          curl -fsSL "$NOTO_CJK_LICENSE_URL" -o deps/fonts/NotoSansCJK-LICENSE.txt
+          echo "$NOTO_CJK_LICENSE_SHA256  deps/fonts/NotoSansCJK-LICENSE.txt" | sha256sum -c -
+          cmake -S "deps/SDL3-${SDL3_VERSION}" -B deps/sdl3-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/deps/sdl3-install" \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          cmake --build deps/sdl3-android --parallel 4
+          cmake --install deps/sdl3-android
+
+      - name: Configure and build Android libmain.so
+        run: |
+          set -euo pipefail
+          cmake -S . -B out-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPSPRECOMP_CCACHE=OFF \
+            -DPORTABLEKIT_ANDROID_APP=ON \
+            -DPORTABLEKIT_RELEASE=ON \
+            -DPORTABLEKIT_FFMPEG=bundled \
+            -DSDL3_DIR="$PWD/deps/sdl3-install/lib/cmake/SDL3"
+          cmake --build out-android --target ReDigitizeNative --parallel 2
+
+      - name: Pack and sign Android APK
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          source portablekit/packaging/sources.sh
+          source packaging/release.env
+          ver="${VERSION#v}"
+          mkdir -p dist
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            export KEYSTORE="$RUNNER_TEMP/release.jks"
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$KEYSTORE"
+          else
+            echo "::warning::ANDROID_KEYSTORE_B64 is not set: signing APK with a throwaway key"
+            unset KEYSTORE KEYSTORE_PASS KEY_ALIAS
+          fi
+          APP_ID="$RELEASE_APP_ID" \
+          GAME_RES="$PWD/packaging/android/res" \
+          NOTICES="$PWD/packaging/THIRD_PARTY_NOTICES.md" \
+          GAME_REPO="$PWD" \
+          FONT_DIR="$PWD/deps/fonts" \
+          VERSION_NAME="$ver" \
+            bash portablekit/packaging/android/build_apk.sh \
+              out-android \
+              "deps/SDL3-${SDL3_VERSION}" \
+              "deps/sdl3-install/lib/libSDL3.so" \
+              "dist/${RELEASE_SLUG}-${ver}-android-arm64-v8a.apk"
+          (cd dist && sha256sum *.apk > SHA256SUMS-android)
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: redigitize-android
+          path: |
+            dist/*-android-arm64-v8a.apk
+            dist/SHA256SUMS-android
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: [linux, windows, android]
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.windows.result == 'success' && needs.android.result == 'success' && (github.ref_type == 'tag' || inputs.tag != '') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: redigitize-linux
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: redigitize-windows
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: redigitize-android
+          path: dist
+
+      - name: Verify checksums
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS-linux
+          sha256sum -c SHA256SUMS-windows
+          sha256sum -c SHA256SUMS-android
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          DRAFT: ${{ inputs.draft && 'true' || 'false' }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*$ ]] || { echo "::error::not a release tag: '$TAG' (vX.Y.Z...)"; exit 1; }
+          cd dist
+          files=(./*.tar.gz ./*-windows-x86_64.zip ./*-android-arm64-v8a.apk SHA256SUMS-linux SHA256SUMS-windows SHA256SUMS-android)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+            exit 0
+          fi
+          flags=()
+          [[ "$DRAFT" == true ]] && flags+=(--draft)
+          [[ "$TAG" == *-* ]] && flags+=(--prerelease)
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "${flags[@]}" \
+            --title "ReDigitizeNative $TAG" --generate-notes --notes "Native port of *Digimon World Re:Digitize* (PSP, \`NPJH-50588\`) for Linux (x86_64), Windows (x86_64), and Android (arm64-v8a).
+
+Bring your own clean Japanese PSP ISO (\`NPJH-50588\`). These packages contain no copyrighted game assets or extracted game text." \
+            "${files[@]}"

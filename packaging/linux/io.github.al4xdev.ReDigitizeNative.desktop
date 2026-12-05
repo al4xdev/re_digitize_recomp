@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ReDigitizeNative
+GenericName=Native port of Digimon World Re:Digitize
+Comment=Play Digimon World Re:Digitize natively from your own disc image
+Exec=redigitize-native
+Icon=io.github.al4xdev.ReDigitizeNative
+Terminal=false
+Categories=Game;RolePlaying;
+Keywords=Digimon;PSP;recompilation;
+StartupNotify=true
