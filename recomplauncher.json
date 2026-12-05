@@ -1,0 +1,98 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "ReDigitizeNative (Digimon World Re:Digitize)",
+  "repo": "al4xdev/re_digitize_recomp",
+  "game": {
+    "kind": "iso",
+    "label": "Your clean Japanese PSP ISO of Digimon World Re:Digitize (NPJH-50588). Pre-patched or modified ISOs are rejected; the built-in installer applies the Operation Decoded English patch locally.",
+    "check": {
+      "iso9660": "NPJH-50588",
+      "ids": ["NPJH-50588", "NPJH50588"]
+    }
+  },
+  "start": {
+    "program": ["ReDigitizeNative.exe", "redigitize-native", "ReDigitizeNative"]
+  },
+  "folders": {
+    "saves": [
+      { "path": "{data}/ms0/PSP/SAVEDATA" }
+    ]
+  },
+  "groups": [
+    { "id": "Video" },
+    { "id": "Game" },
+    { "id": "Controls" }
+  ],
+  "settings": [
+    {
+      "id": "aspect",
+      "label": "Aspect ratio",
+      "group": "Video",
+      "in": "env",
+      "help": "Fill expands the 3D scene to 16:10 / widescreen; Original keeps PSP 16:9.",
+      "choices": [
+        { "label": "Fill (Widescreen)", "set": { "REDIGITIZE_ASPECT": "fill" } },
+        { "label": "Original (16:9)", "set": { "REDIGITIZE_ASPECT": "original", "REDIGITIZE_NO_ASPECT_FILL": "1" } }
+      ]
+    },
+    {
+      "id": "fast_text",
+      "label": "Dialogue text speed",
+      "group": "Game",
+      "in": "env",
+      "help": "3x faster dialogue text speed.",
+      "choices": [
+        { "label": "3x (Default)", "set": {} },
+        { "label": "Original (1x)", "set": { "REDIGITIZE_NO_FAST_TEXT": "1" } }
+      ]
+    },
+    {
+      "id": "stage_lifespan",
+      "label": "Stage-scaled lifespan",
+      "group": "Game",
+      "in": "env",
+      "help": "Scales lifespan drain by active Digimon stage (4x Rookie, 2x Champion, 1.33x Ultimate, 1x Mega).",
+      "choices": [
+        { "label": "On (Default)", "set": {} },
+        { "label": "Original (1x)", "set": { "REDIGITIZE_NO_STAGE_LIFESPAN": "1" } }
+      ]
+    },
+    {
+      "id": "smart_ai",
+      "label": "Battle AI",
+      "group": "Game",
+      "in": "env",
+      "help": "Reduces battle AI hesitation/wait and boosts steering responsiveness.",
+      "choices": [
+        { "label": "Enhanced (Default)", "set": {} },
+        { "label": "Original", "set": { "REDIGITIZE_NO_SMART_AI": "1" } }
+      ]
+    },
+    {
+      "id": "analog_camera",
+      "label": "Right-stick & mouse camera",
+      "group": "Controls",
+      "in": "env",
+      "help": "Controls field camera with the right analog stick or mouse.",
+      "choices": [
+        { "label": "On (Default)", "set": {} },
+        { "label": "Off", "set": { "REDIGITIZE_NO_ANALOG_CAMERA": "1" } }
+      ]
+    },
+    {
+      "id": "analog_run",
+      "label": "Analog walk/run + X sprint",
+      "group": "Controls",
+      "in": "env",
+      "help": "Gradual analog walk/run with sprint while holding X.",
+      "choices": [
+        { "label": "On (Default)", "set": {} },
+        { "label": "Off", "set": { "REDIGITIZE_NO_ANALOG_RUN": "1" } }
+      ]
+    }
+  ],
+  "actions": [
+    { "id": "saves", "label": "Saves", "help": "Your PSP save data.", "open": "saves" }
+  ]
+}
