@@ -2,8 +2,7 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+*'
+    tags: ["v[0-9]*.[0-9]*.[0-9]*"]
   workflow_dispatch:
     inputs:
       tag:
@@ -281,8 +280,9 @@ jobs:
           flags=()
           [[ "$DRAFT" == true ]] && flags+=(--draft)
           [[ "$TAG" == *-* ]] && flags+=(--prerelease)
+          notes=$(printf '%s\n\n%s\n' \
+            "Native port of *Digimon World Re:Digitize* (PSP, \`NPJH-50588\`) for Linux (x86_64), Windows (x86_64), and Android (arm64-v8a)." \
+            "Bring your own clean Japanese PSP ISO (\`NPJH-50588\`). These packages contain no copyrighted game assets or extracted game text.")
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "${flags[@]}" \
-            --title "ReDigitizeNative $TAG" --generate-notes --notes "Native port of *Digimon World Re:Digitize* (PSP, \`NPJH-50588\`) for Linux (x86_64), Windows (x86_64), and Android (arm64-v8a).
-
-Bring your own clean Japanese PSP ISO (\`NPJH-50588\`). These packages contain no copyrighted game assets or extracted game text." \
+            --title "ReDigitizeNative $TAG" --generate-notes --notes "$notes" \
             "${files[@]}"
