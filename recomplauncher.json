@@ -5,16 +5,41 @@
   "repo": "al4xdev/re_digitize_recomp",
   "game": {
     "kind": "iso",
-    "label": "Your clean Japanese PSP ISO of Digimon World Re:Digitize (NPJH-50588). Pre-patched or modified ISOs are rejected; the built-in installer applies the Operation Decoded English patch locally.",
+    "label": "Your Japanese PSP ISO of Digimon World Re:Digitize (NPJH-50588, UMD or PSN release) or an ISO pre-patched with Operation Decoded v1.1.",
     "check": {
       "iso9660": "NPJH-50588",
       "ids": ["NPJH-50588", "NPJH50588"]
     },
     "dumps": [
       {
-        "name": "Japan",
+        "name": "Japan (UMD)",
         "size": 1060044800,
         "crc32": "4f15a275"
+      },
+      {
+        "name": "Japan (PSN)",
+        "size": 1060044800,
+        "crc32": "9e800037"
+      },
+      {
+        "name": "Operation Decoded v1.1 (UMD, sub)",
+        "size": 1044400128,
+        "crc32": "49201a80"
+      },
+      {
+        "name": "Operation Decoded v1.1 (UMD, dub)",
+        "size": 1044406272,
+        "crc32": "6caa4b40"
+      },
+      {
+        "name": "Operation Decoded v1.1 (PSN, sub)",
+        "size": 1044254720,
+        "crc32": "579c7bd1"
+      },
+      {
+        "name": "Operation Decoded v1.1 (PSN, dub)",
+        "size": 1044260864,
+        "crc32": "5b2c5ff1"
       }
     ]
   },

@@ -6,7 +6,7 @@ Native port of *Digimon World Re:Digitize* (PSP, Japanese release `NPJH-50588`) 
 
 ## Legal Notice
 
-This repository contains **no copyrighted game assets, executables, or extracted game text**. You must supply your own clean copy of the Japanese PSP ISO (`NPJH-50588`).
+This repository contains **no copyrighted game assets, executables, or extracted game text**. You must supply your own legally obtained PSP ISO of the Japanese release (`NPJH-50588`, UMD or PSN pressing).
 
 The unmodified Operation Decoded English fan translation (v1.1) patch files in `third_party/operation-decoded/` are redistributed under **CC BY-NC-ND 4.0** and applied locally on your machine during installation.
 
@@ -29,15 +29,15 @@ If you have a decrypted `EBOOT.ELF` and want to regenerate the AOT recompiled C+
 
 ## Installing & Running
 
-Run the installer against your clean Japanese ISO:
+Run the installer against your Japanese ISO (UMD or PSN) or an ISO that already has the Operation Decoded v1.1 patch applied:
 
 ```bash
 ./out/bin/ReDigitizeNative --install /path/to/Digimon_World_Re_Digitize_JP.iso
 ```
 
-- By default, `--install` applies the Operation Decoded `sub` patch (English text, Japanese voices).
+- By default, `--install` applies the Operation Decoded `sub` patch (English text, Japanese voices) to a clean UMD or PSN ISO.
 - Use `--patch dub` for the dubbed patch or `--patch none` for an unpatched Japanese install.
-- Pre-patched or modified ISOs are rejected at install time; always pass a clean Japanese disc image.
+- ISOs that already have the Operation Decoded v1.1 translation patch applied are detected automatically and installed directly without re-applying a disc patch.
 
 Once installed, launch `./out/bin/ReDigitizeNative`.
 

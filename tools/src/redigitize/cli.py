@@ -22,8 +22,12 @@ def _usrdir(args) -> Path:
     """--usrdir, else the disc extracted by `setup`, else game/jp/disc."""
     if getattr(args, "usrdir", None):
         return Path(args.usrdir)
-    local = L.Layout(L.DEFAULT_ROOT).usrdir_jp
-    return local if (local / "ARCV0.BIN").is_file() else LEGACY_USRDIR
+    lay = L.Layout(L.DEFAULT_ROOT)
+    if (lay.usrdir_jp / "ARCV0.BIN").is_file():
+        return lay.usrdir_jp
+    if (lay.usrdir_en / "ARCV0.BIN").is_file():
+        return lay.usrdir_en
+    return LEGACY_USRDIR
 
 
 def _open(args) -> arcv_mod.Arcv:
@@ -193,7 +197,8 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("setup", help="verify the disc, extract, apply the English "
                                      "patch, export strings (idempotent)")
-    p.add_argument("--iso", required=True, help="original Japanese ISO (NPJH-50588)")
+    p.add_argument("--iso", required=True,
+                   help="Japanese UMD/PSN ISO or Operation Decoded v1.1 patched ISO (NPJH-50588)")
     p.add_argument("--patch", choices=L.PATCH_CHOICES, default="sub",
                    help="sub = Japanese voices + English subtitles (default), "
                         "dub = English voices, none = Japanese only")

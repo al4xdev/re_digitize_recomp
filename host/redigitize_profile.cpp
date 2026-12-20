@@ -55,15 +55,53 @@ constexpr std::uint64_t kCodeUnitHashes[] = {
 // plain, already relocated executable of the same module: a few hundred
 // instruction words differ from the Japanese one (layout constants, message
 // ids and some new routines), so it runs the Japanese corpus and the 16 KiB
-// units that differ run under the interpreter. Its text comes from the
-// disc image (ARCV0.BIN), which the installer takes from the same ISO.
+// units that differ run under the patch corpus or interpreter. Its text comes
+// from the disc image (ARCV0.BIN), whether patched during setup or supplied on
+// an already-patched ISO.
 constexpr ProfileVariant kVariants[] = {
     {
         .key = "en-operation-decoded",
         .name = "English translation (Operation Decoded 1.1)",
         .executable_sha256 = "281076c9e88876c72874e80e34f19bb0fef54abf8b4573c650768814f52816e9",
         .shares_main_corpus = true,
-        .accept_at_install = false,
+        .accept_at_install = true,
+        .pre_patched = true,
+    },
+};
+
+constexpr DiscPatchDelta kSubDeltas[] = {
+    {
+        // Clean Japanese UMD dump (MD5 031400B3FEBB5C3B7CC5C83776C119F7).
+        .patch_file = "031400B3FEBB5C3B7CC5C83776C119F7_sub.xdelta",
+        .source_sha256 = "2e103d07039f961079a78fe5abd9af3135587b78e3e98fb526a425818be8afc9",
+        .target_sha256 = "b5eb7bdbb668def7b37101ceef014ae761b2c5277941ec5267ef8f973e743c9a",
+        .source_size_bytes = 1060044800ull,
+        .target_size_bytes = 1044400128ull,
+    },
+    {
+        // Clean Japanese PSN dump (MD5 512BA70738889081F262CBAFE5E49143).
+        .patch_file = "512BA70738889081F262CBAFE5E49143_sub.xdelta",
+        .source_sha256 = "9bdc77a0f999be9cfcf8039d8b9e5492380002efa544c14946d693c4bdd9a1b2",
+        .target_sha256 = "d6ed6e557690a34c25d2956cae6eb1bbea66b0c964ef0bfe78e70fc8e89c46cf",
+        .source_size_bytes = 1060044800ull,
+        .target_size_bytes = 1044254720ull,
+    },
+};
+
+constexpr DiscPatchDelta kDubDeltas[] = {
+    {
+        .patch_file = "031400B3FEBB5C3B7CC5C83776C119F7_dub.xdelta",
+        .source_sha256 = "2e103d07039f961079a78fe5abd9af3135587b78e3e98fb526a425818be8afc9",
+        .target_sha256 = "423fa452c9b425713977aec07b80d96be27c16052a452861e93e58caefca073f",
+        .source_size_bytes = 1060044800ull,
+        .target_size_bytes = 1044406272ull,
+    },
+    {
+        .patch_file = "512BA70738889081F262CBAFE5E49143_dub.xdelta",
+        .source_sha256 = "9bdc77a0f999be9cfcf8039d8b9e5492380002efa544c14946d693c4bdd9a1b2",
+        .target_sha256 = "a6fefd53137313770a1fd9db4eb467298d7d5ced581de62b295dd687f54b1db3",
+        .source_size_bytes = 1060044800ull,
+        .target_size_bytes = 1044260864ull,
     },
 };
 
@@ -72,18 +110,13 @@ constexpr DiscPatch kDiscPatches[] = {
         .key = "sub",
         .name = "English (Japanese voices)",
         .description = "Operation Decoded 1.1 translation with original Japanese voices.",
-        .patch_file = "031400B3FEBB5C3B7CC5C83776C119F7_sub.xdelta",
-        .source_sha256 = "2e103d07039f961079a78fe5abd9af3135587b78e3e98fb526a425818be8afc9",
-        .target_sha256 = "b5eb7bdbb668def7b37101ceef014ae761b2c5277941ec5267ef8f973e743c9a",
-        .target_size_bytes = 1044400128ull,
+        .deltas = kSubDeltas,
     },
     {
         .key = "dub",
         .name = "English (English voices)",
         .description = "Operation Decoded 1.1 translation with dubbed voices.",
-        .patch_file = "031400B3FEBB5C3B7CC5C83776C119F7_dub.xdelta",
-        .source_sha256 = "2e103d07039f961079a78fe5abd9af3135587b78e3e98fb526a425818be8afc9",
-        .target_sha256 = "423fa452c9b425713977aec07b80d96be27c16052a452861e93e58caefca073f",
+        .deltas = kDubDeltas,
     },
 };
 
@@ -159,8 +192,9 @@ const GameProfile &game() {
         .executable_path_on_disc = "PSP_GAME/SYSDIR/EBOOT.BIN",
         .param_sfo_path_on_disc = "PSP_GAME/PARAM.SFO",
         .release_name = "the Japanese release",
-        // PSP_GAME/SYSDIR/EBOOT.BIN of the Japanese release, and the
-        // executable it decrypts to (module name P10_EXE).
+        // PSP_GAME/SYSDIR/EBOOT.BIN of the UMD release, and the executable
+        // both the UMD (d8cb49e1...) and PSN (32835c79...) EBOOT.BINs decrypt
+        // to under decryption_tag 0xD91613F0 (module name P10_EXE).
         .encrypted_executable_sha256 = "d8cb49e1c0d7d8acb9a540f71b84d73602805e80ba94f8a91d0beb2aab019c19",
         .executable_sha256 = "e96163460bf71fa7171d268d38ca768cc9836749d07de231e7855868eec698d5",
         // The "~PSP" header's tag at offset 0xD0, and the key the published

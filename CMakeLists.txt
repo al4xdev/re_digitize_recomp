@@ -29,6 +29,8 @@ add_custom_command(TARGET ReDigitizeNative POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/operation-decoded/data/031400B3FEBB5C3B7CC5C83776C119F7_sub.xdelta"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/operation-decoded/data/031400B3FEBB5C3B7CC5C83776C119F7_dub.xdelta"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/operation-decoded/data/512BA70738889081F262CBAFE5E49143_sub.xdelta"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/operation-decoded/data/512BA70738889081F262CBAFE5E49143_dub.xdelta"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/operation-decoded/license.txt"
         "$<TARGET_FILE_DIR:ReDigitizeNative>/patches"
     COMMENT "Copying translation patches")
