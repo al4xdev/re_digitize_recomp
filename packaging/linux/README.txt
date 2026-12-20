@@ -4,7 +4,7 @@ ReDigitizeNative for Linux (x86-64)
 A native port of Digimon World Re:Digitize for the PSP, built on PortableKit.
 ReDigitizeNative does not include any game assets or original game files. You
 must provide your own legally obtained copy of the Japanese release
-(NPJH-50588) as an uncompressed .iso disc image.
+(NPJH-50588, UMD or PSN) or an Operation Decoded v1.1 patched .iso disc image.
 
 Start it with:
 

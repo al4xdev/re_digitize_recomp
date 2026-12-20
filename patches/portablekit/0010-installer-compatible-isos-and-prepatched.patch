@@ -1,0 +1,898 @@
+Support compatible re-encrypted ~PSP executables, multi-source VCDIFF disc
+patches, and pre-patched translation disc images in the installer.
+
+- Allow prepare_executable() and inspect() to decrypt ~PSP executables whose
+  tag matches GameProfile::decryption_tag and verify the decrypted payload
+  hash against known executables (covering e.g. PSN pressings re-encrypted
+  with a distinct per-file key).
+- Add DiscPatchDelta and DiscPatch::deltas so a single patch choice (sub/dub)
+  can match multiple clean source dumps (UMD and PSN) by size and SHA-256.
+- Add ProfileVariant::pre_patched and ImageInfo::pre_patched/patchable so
+  already-patched disc images (and target-hash matches) skip redundant VCDIFF
+  patching in CLI, dialogs, and setup screens, including --in-place installs.
+- Add portablekit_installer_tests covering UMD, PSN, pre-patched, trimmed,
+  and unsupported ELF disc images.
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 508af77..9f1ce75 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -597,4 +597,23 @@ if(PSPRECOMP_BUILD_TESTS)
+     target_link_libraries(portablekit_vcdiff_tests PRIVATE psprecomp_core)
+     set_target_properties(portablekit_vcdiff_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+     add_test(NAME portablekit_vcdiff_tests COMMAND portablekit_vcdiff_tests)
++
++    set_source_files_properties("${PORTABLEKIT_ROOT}/third_party/tiny_aes/aes.c" PROPERTIES LANGUAGE CXX)
++    add_executable(portablekit_installer_tests
++        "${PORTABLEKIT_ROOT}/tests/installer_tests.cpp"
++        "${PORTABLEKIT_ROOT}/host/install/installer.cpp"
++        "${PORTABLEKIT_ROOT}/host/install/executable_preparation.cpp"
++        "${PORTABLEKIT_ROOT}/host/install/user_data.cpp"
++        "${PORTABLEKIT_ROOT}/host/install/vcdiff.cpp"
++        "${PORTABLEKIT_ROOT}/host/kernel/iso_image.cpp"
++        "${PORTABLEKIT_ROOT}/host/app_paths.cpp"
++        "${PORTABLEKIT_ROOT}/host/profile.cpp"
++        "${PORTABLEKIT_ROOT}/host/crypto_keys_builtin.cpp"
++        "${PORTABLEKIT_ROOT}/third_party/tiny_aes/aes.c")
++    target_compile_features(portablekit_installer_tests PRIVATE cxx_std_20)
++    target_include_directories(portablekit_installer_tests PRIVATE
++        "${PORTABLEKIT_ROOT}/host" "${PORTABLEKIT_ROOT}/include" "${PORTABLEKIT_ROOT}/third_party")
++    target_link_libraries(portablekit_installer_tests PRIVATE psprecomp_core)
++    set_target_properties(portablekit_installer_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
++    add_test(NAME portablekit_installer_tests COMMAND portablekit_installer_tests)
+ endif()
+diff --git a/host/install/executable_preparation.cpp b/host/install/executable_preparation.cpp
+index d06b605..d8210f1 100644
+--- a/host/install/executable_preparation.cpp
++++ b/host/install/executable_preparation.cpp
+@@ -231,15 +231,20 @@ std::vector<std::uint8_t> prepare_executable(std::span<const std::uint8_t> eboot
+         return {eboot_bin.begin(), eboot_bin.end()};
+     }
+     const ProfileVariant *variant = find_variant_by_encrypted(eboot_sha256);
+-    if (variant == nullptr && eboot_sha256 != game().encrypted_executable_sha256)
++    const bool matches_encrypted = variant != nullptr || eboot_sha256 == game().encrypted_executable_sha256;
++    const bool matches_tag = game().decryption_tag != 0u && executable_tag(eboot_bin) == game().decryption_tag;
++    if (!matches_encrypted && !matches_tag)
+         throw psprecomp::Error("EBOOT.BIN is not the supported executable of " + std::string(game().game_title) + " (" +
+                                game().disc_id_display + ")");
+-    // The hash already pins the file; the profile names the key its tag selects.
+     const TagKeyMaterial tag{game().decryption_tag, game().decryption_key, game().decryption_key_table};
+     std::vector<std::uint8_t> executable = decrypt_executable(eboot_bin, tag, progress);
+-    const char *expected = variant != nullptr ? variant->executable_sha256 : game().executable_sha256;
+-    if (expected == nullptr || psprecomp::sha256_bytes(executable) != expected)
++    const std::string prepared_sha256 = psprecomp::sha256_bytes(executable);
++    if (variant != nullptr) {
++        if (variant->executable_sha256 == nullptr || prepared_sha256 != variant->executable_sha256)
++            throw psprecomp::Error("The prepared executable does not match the supported one");
++    } else if (!is_known_executable(prepared_sha256)) {
+         throw psprecomp::Error("The prepared executable does not match the supported one");
++    }
+     return executable;
+ }
+ 
+diff --git a/host/install/executable_preparation.hpp b/host/install/executable_preparation.hpp
+index 0fdef5e..5ccc23b 100644
+--- a/host/install/executable_preparation.hpp
++++ b/host/install/executable_preparation.hpp
+@@ -13,11 +13,11 @@ namespace portablekit::install {
+ // Turns PSP_GAME/SYSDIR/EBOOT.BIN of the supported disc into the executable
+ // the recompiled code was generated from.
+ //
+-// This is deliberately not a general tool: it accepts only the one file whose
+-// SHA-256 is portablekit::game().encrypted_executable_sha256, handles only the header layout that
+-// file uses, and checks the result against portablekit::game().executable_sha256. Anything else is
+-// refused with psprecomp::Error. Only the installer calls it, with a callback
+-// that receives the bytes decrypted so far and the total.
++// Accepts a known plain ELF executable, the profile's encrypted EBOOT.BIN, or
++// another "~PSP" executable of the same release whose tag matches
++// portablekit::game().decryption_tag and whose decrypted payload hashes to a
++// known executable (such as a PSN pressing re-encrypted with a different
++// per-file key). Anything else is refused with psprecomp::Error.
+ [[nodiscard]] std::vector<std::uint8_t>
+ prepare_executable(std::span<const std::uint8_t> eboot_bin,
+                    const std::function<void(std::uint64_t done, std::uint64_t total)> &progress = {});
+diff --git a/host/install/installer.cpp b/host/install/installer.cpp
+index dabc96d..5d0de10 100644
+--- a/host/install/installer.cpp
++++ b/host/install/installer.cpp
+@@ -89,8 +89,35 @@ std::map<std::string, std::string> parse_sfo(const std::vector<std::uint8_t> &sf
+ struct Inspection {
+     ImageInfo info;
+     std::vector<std::uint8_t> eboot_bin;
++    std::vector<std::uint8_t> prepared_executable;
+ };
+ 
++std::vector<DiscPatchDelta> patch_deltas(const DiscPatch &patch) {
++    if (!patch.deltas.empty()) return {patch.deltas.begin(), patch.deltas.end()};
++    if (patch.patch_file != nullptr)
++        return {DiscPatchDelta{patch.patch_file, patch.source_sha256, patch.target_sha256,
++                               patch.source_size_bytes, patch.target_size_bytes}};
++    return {};
++}
++
++bool image_matches_any_patch_size(std::uint64_t size_bytes) {
++    for (const DiscPatch &patch : portablekit::game().disc_patches) {
++        for (const DiscPatchDelta &delta : patch_deltas(patch)) {
++            if (delta.source_size_bytes == 0u || delta.source_size_bytes == size_bytes) return true;
++        }
++    }
++    return false;
++}
++
++const DiscPatch *find_applied_disc_patch(std::string_view image_sha256) {
++    for (const DiscPatch &patch : portablekit::game().disc_patches) {
++        for (const DiscPatchDelta &delta : patch_deltas(patch)) {
++            if (delta.target_sha256 != nullptr && image_sha256 == delta.target_sha256) return &patch;
++        }
++    }
++    return nullptr;
++}
++
+ Inspection inspect(const std::filesystem::path &path, bool allow_derived_variants = false) {
+     const std::string name = display_name(path);
+     std::error_code ec;
+@@ -154,14 +181,25 @@ Inspection inspect(const std::filesystem::path &path, bool allow_derived_variant
+                        result.eboot_bin[2] == 'L' && result.eboot_bin[3] == 'F';
+     const ProfileVariant *variant = find_variant_by_encrypted(eboot_sha256);
+     if (variant == nullptr && plain) variant = find_variant(eboot_sha256);
++    if (variant == nullptr && !plain && eboot_sha256 != portablekit::game().encrypted_executable_sha256 &&
++        portablekit::game().decryption_tag != 0u &&
++        executable_tag(result.eboot_bin) == portablekit::game().decryption_tag) {
++        try {
++            result.prepared_executable = prepare_executable(result.eboot_bin);
++            variant = find_variant(psprecomp::sha256_bytes(result.prepared_executable));
++        } catch (const std::exception &) {
++            result.prepared_executable.clear();
++        }
++    }
+     if (!allow_derived_variants && variant != nullptr && !variant->accept_at_install)
+         throw InstallError("\"" + name + "\" is already modified (" + variant->name + "). " +
+                            std::string(portablekit::game().project_name) + " needs an unmodified disc image of " +
+                            portablekit::game().game_title + " (" + portablekit::game().disc_id_display +
+                            "); the patch is applied automatically during setup.");
+-    // The release, an edition of it (ProfileVariant), or a plain executable
+-    // the profile agrees to run without knowing it.
++    // The release, another ~PSP pressing that decrypts to it, an edition of it
++    // (ProfileVariant), or a plain executable the profile agrees to run.
+     const bool known = eboot_sha256 == portablekit::game().encrypted_executable_sha256 ||
++                       !result.prepared_executable.empty() ||
+                        (variant != nullptr && (allow_derived_variants || variant->accept_at_install)) ||
+                        (plain && portablekit::is_known_executable(eboot_sha256));
+     if (!known && plain && portablekit::game().run_unknown_executables)
+@@ -173,6 +211,9 @@ Inspection inspect(const std::filesystem::path &path, bool allow_derived_variant
+                            "), but its executable is not the version " + std::string(portablekit::game().project_name) + " supports. The image may be patched, "
+                            "modified or damaged; make it again from an unmodified disc.");
+     result.info.size_bytes = iso->size_bytes();
++    result.info.variant = variant;
++    result.info.pre_patched = variant != nullptr && variant->pre_patched;
++    result.info.patchable = !result.info.pre_patched && image_matches_any_patch_size(result.info.size_bytes);
+     return result;
+ }
+ 
+@@ -233,39 +274,89 @@ std::string hash_file_with_progress(const std::filesystem::path &path, std::uint
+ 
+ void install_checked(const std::filesystem::path &image, ImageStorage storage, const std::filesystem::path &data_dir,
+                      const ProgressFn &progress, const portablekit::DiscPatch *patch) {
++    Inspection inspection = inspect(image);
++    if (inspection.info.pre_patched && patch != nullptr) {
++        std::cout << "Note: \"" << display_name(image) << "\" already has " << inspection.info.variant->name
++                  << " applied; skipping disc patching.\n";
++        patch = nullptr;
++    }
+     if (patch != nullptr && storage == ImageStorage::InPlace)
+         throw InstallError("A disc patch cannot be applied in place. Copy the disc image instead.");
+ 
+-    Inspection inspection = inspect(image);
++    std::optional<DiscPatchDelta> chosen_delta;
++    if (patch != nullptr) {
++        const std::vector<DiscPatchDelta> deltas = patch_deltas(*patch);
++        if (deltas.empty())
++            throw InstallError("Disc patch \"" + std::string(patch->name) + "\" has no patch files configured.");
++
++        std::vector<DiscPatchDelta> size_matched;
++        bool needs_hash = false;
++        for (const DiscPatchDelta &delta : deltas) {
++            if (delta.source_size_bytes == 0u || delta.source_size_bytes == inspection.info.size_bytes) {
++                size_matched.push_back(delta);
++                if (delta.source_sha256 != nullptr) needs_hash = true;
++            }
++        }
++        bool may_be_target = false;
++        for (const DiscPatch &candidate : portablekit::game().disc_patches) {
++            for (const DiscPatchDelta &delta : patch_deltas(candidate)) {
++                if (delta.target_sha256 != nullptr &&
++                    (delta.target_size_bytes == 0u || delta.target_size_bytes == inspection.info.size_bytes)) {
++                    may_be_target = true;
++                }
++            }
++        }
++        if (size_matched.empty() && !may_be_target)
++            throw InstallError("\"" + display_name(image) +
++                               "\" does not match an unmodified disc image expected by \"" + patch->name +
++                               "\". Use a clean disc image to apply the patch, or install unpatched (--patch none).");
++
++        std::string source_hash;
++        if (needs_hash || size_matched.empty()) {
++            source_hash =
++                hash_file_with_progress(image, inspection.info.size_bytes, "Verifying the disc image", progress);
++        }
++        for (const DiscPatchDelta &delta : size_matched) {
++            if (delta.source_sha256 == nullptr || source_hash == delta.source_sha256) {
++                chosen_delta = delta;
++                break;
++            }
++        }
++        if (!chosen_delta && !source_hash.empty()) {
++            if (const DiscPatch *already = find_applied_disc_patch(source_hash); already != nullptr) {
++                std::cout << "Note: \"" << display_name(image) << "\" already has " << already->name
++                          << " applied; skipping disc patching.\n";
++                patch = nullptr;
++            }
++        }
++        if (patch != nullptr && !chosen_delta)
++            throw InstallError("\"" + display_name(image) +
++                               "\" does not match an unmodified disc image expected by \"" + patch->name +
++                               "\". Use a clean disc image to apply the patch, or install unpatched (--patch none).");
++    }
++
+     std::filesystem::create_directories(data_dir);
+ 
+     const std::filesystem::path copied = data_dir / kCopiedImageFile;
+     const std::filesystem::path copying = data_dir / (std::string(kCopiedImageFile) + ".part");
+     const bool copy = patch != nullptr || (storage == ImageStorage::Copy && !same_file(image, copied));
+     if (patch != nullptr) {
+-        const std::filesystem::path delta_path = bundled_patch_directory() / patch->patch_file;
++        const std::filesystem::path delta_path = bundled_patch_directory() / chosen_delta->patch_file;
+         std::error_code ec;
+         if (!std::filesystem::is_regular_file(delta_path, ec))
+             throw InstallError("Missing patch file \"" + path_to_utf8(delta_path) + "\".");
+ 
+-        const std::uint64_t needed = patch->target_size_bytes != 0u ? patch->target_size_bytes + kFreeSpaceMargin
+-                                                                    : space_needed_to_copy(inspection.info);
++        const std::uint64_t needed = chosen_delta->target_size_bytes != 0u
++                                         ? chosen_delta->target_size_bytes + kFreeSpaceMargin
++                                         : space_needed_to_copy(inspection.info);
+         const auto space = available_space(data_dir);
+         if (space && *space < needed)
+             throw InstallError("Not enough free space to patch the disc image: it needs " + megabytes(needed) +
+                                " in \"" + path_to_utf8(data_dir) + "\" and " + megabytes(*space) + " is free.");
+ 
+-        if (patch->source_sha256 != nullptr) {
+-            const std::string got = hash_file_with_progress(
+-                image, inspection.info.size_bytes, "Verifying the disc image", progress);
+-            if (got != patch->source_sha256)
+-                throw InstallError("\"" + display_name(image) +
+-                                   "\" does not match the unmodified disc image expected by \"" + patch->name + "\".");
+-        }
+-
+         const std::string patch_stage = std::string("Applying ") + patch->name;
+         const std::uint64_t expected_total =
+-            patch->target_size_bytes != 0u ? patch->target_size_bytes : inspection.info.size_bytes;
++            chosen_delta->target_size_bytes != 0u ? chosen_delta->target_size_bytes : inspection.info.size_bytes;
+         progress(patch_stage, 0u, expected_total);
+         psprecomp::Sha256 out_hasher;
+         try {
+@@ -281,7 +372,7 @@ void install_checked(const std::filesystem::path &image, ImageStorage storage, c
+             std::filesystem::remove(copying, ec);
+             throw;
+         }
+-        if (patch->target_sha256 != nullptr && out_hasher.finish() != patch->target_sha256) {
++        if (chosen_delta->target_sha256 != nullptr && out_hasher.finish() != chosen_delta->target_sha256) {
+             std::filesystem::remove(copying, ec);
+             throw InstallError("The patched disc image did not match the expected checksum.");
+         }
+@@ -318,9 +409,14 @@ void install_checked(const std::filesystem::path &image, ImageStorage storage, c
+     const std::string stage = "Preparing the executable";
+     progress(stage, 0u, 1u);
+     const std::vector<std::uint8_t> executable =
+-        prepare_executable(inspection.eboot_bin, [&](std::uint64_t done, std::uint64_t total) {
+-            progress(stage, done, total);
+-        });
++        !inspection.prepared_executable.empty()
++            ? [&] {
++                  progress(stage, inspection.prepared_executable.size(), inspection.prepared_executable.size());
++                  return std::move(inspection.prepared_executable);
++              }()
++            : prepare_executable(inspection.eboot_bin, [&](std::uint64_t done, std::uint64_t total) {
++                  progress(stage, done, total);
++              });
+     const std::filesystem::path executable_path = data_dir / kExecutableFile;
+     const std::filesystem::path executable_partial = data_dir / (std::string(kExecutableFile) + ".part");
+     write_file(executable_partial, executable);
+@@ -448,7 +544,7 @@ bool run_installer(InstallerUi &ui, const std::filesystem::path &data_dir) {
+                 ImageInfo info;
+                 ui.run_task("Checking the disc image", [&] { info = check_image(*image); });
+                 const portablekit::DiscPatch *patch = nullptr;
+-                if (!portablekit::game().disc_patches.empty()) {
++                if (!portablekit::game().disc_patches.empty() && info.patchable) {
+                     const auto chosen_patch = ui.choose_patch(*image, info, data_dir);
+                     if (!chosen_patch) continue;  // choose another image
+                     patch = *chosen_patch;
+diff --git a/host/install/installer.hpp b/host/install/installer.hpp
+index 5d768c1..80d9826 100644
+--- a/host/install/installer.hpp
++++ b/host/install/installer.hpp
+@@ -17,6 +17,7 @@
+ // (host/ui), or SDL message boxes where those cannot be shown.
+ namespace portablekit {
+ struct DiscPatch;
++struct ProfileVariant;
+ }
+ 
+ namespace portablekit::install {
+@@ -41,6 +42,15 @@ enum class ImageStorage {
+ 
+ struct ImageInfo {
+     std::uint64_t size_bytes{};
++    // Non-null when the disc image already holds a ProfileVariant rather than
++    // the base release executable.
++    const portablekit::ProfileVariant *variant = nullptr;
++    // True when the disc image already carries an externally applied patch
++    // (variant->pre_patched), so bundled disc_patches must be skipped.
++    bool pre_patched = false;
++    // True when at least one bundled DiscPatch accepts an unmodified image of
++    // this size and pre_patched is false.
++    bool patchable = false;
+ };
+ 
+ // Checks that path is an unmodified image of the supported release: the disc
+diff --git a/host/install/installer_dialogs.cpp b/host/install/installer_dialogs.cpp
+index a312831..ccc68c4 100644
+--- a/host/install/installer_dialogs.cpp
++++ b/host/install/installer_dialogs.cpp
+@@ -145,8 +145,16 @@ public:
+ #endif
+         const std::uint64_t tenths = (info.size_bytes + 50'000'000u) / 100'000'000u;
+         const std::string size = std::to_string(tenths / 10u) + "." + std::to_string(tenths % 10u) + " GB";
+-        const std::string text = "The image is " + std::string(portablekit::game().game_title) + " (" + portablekit::game().disc_id_display +
+-                                 ") and passed its checks.\n\n"
++        std::string status = "The image is " + std::string(portablekit::game().game_title) + " (" +
++                             portablekit::game().disc_id_display + ") and passed its checks.";
++        if (info.pre_patched && info.variant != nullptr) {
++            status += "\n\nPre-applied patch detected: " + std::string(info.variant->name) +
++                      ". Setup will install it without re-applying a disc patch.";
++        } else if (!portablekit::game().disc_patches.empty() && !info.patchable) {
++            status += "\n\nModified disc image detected; bundled patches require an unmodified disc, so this image "
++                      "will be installed as-is.";
++        }
++        const std::string text = status + "\n\n"
+                                  "Copy it into " + std::string(portablekit::game().project_name) + "'s data folder (recommended, " +
+                                  size +
+                                  "), so the game keeps working if the original is moved or deleted?\n\n"
+diff --git a/host/main.cpp b/host/main.cpp
+index f85fb41..e178129 100644
+--- a/host/main.cpp
++++ b/host/main.cpp
+@@ -298,6 +298,18 @@ int install_from_command_line(const Options &options) {
+     }
+     const std::filesystem::path data_dir = install::user_data_directory();
+     try {
++        const install::ImageInfo info = install::check_image(*options.install_image);
++        if (info.pre_patched) {
++            patch = nullptr;
++            if (!options.patch || *options.patch != "none") {
++                std::cout << "Note: \"" << install::path_to_utf8(options.install_image->filename()) << "\" already has "
++                          << info.variant->name << " applied; skipping disc patching.\n";
++            }
++        } else if (!options.patch && patch != nullptr && !info.patchable) {
++            patch = nullptr;
++            std::cout << "Note: \"" << install::path_to_utf8(options.install_image->filename())
++                      << "\" is already modified; skipping bundled disc patches and installing as-is.\n";
++        }
+         install::install(*options.install_image,
+                          options.in_place ? install::ImageStorage::InPlace : install::ImageStorage::Copy, data_dir,
+                          install::print_progress, patch);
+diff --git a/host/profile.hpp b/host/profile.hpp
+index 0f6b2ab..f72e028 100644
+--- a/host/profile.hpp
++++ b/host/profile.hpp
+@@ -161,6 +161,22 @@ struct ProfileVariant {
+     // False: the installer refuses an image holding this edition and asks for
+     // the unmodified disc instead (for a patch the installer applies itself).
+     bool accept_at_install = true;
++    // True: this edition comes from applying one of the port's bundled
++    // disc_patches externally (a pre-patched disc image). When accepted at
++    // install, setup detects that the patch is already applied, skips
++    // re-applying disc_patches, and installs the image directly.
++    bool pre_patched = false;
++};
++
++// One source-specific delta file for a bundled DiscPatch, allowing a single
++// patch option (e.g. "sub" or "dub") to accept multiple clean dumps of the
++// release (such as UMD and PSN pressings) matched by source_sha256.
++struct DiscPatchDelta {
++    const char *patch_file;             // relative to bundled_patch_directory()
++    const char *source_sha256 = nullptr;
++    const char *target_sha256 = nullptr;
++    std::uint64_t source_size_bytes = 0u;
++    std::uint64_t target_size_bytes = 0u;
+ };
+ 
+ // A VCDIFF (xdelta3) patch bundled with the port that the installer can apply
+@@ -169,10 +185,14 @@ struct DiscPatch {
+     const char *key;                    // CLI and identifier, e.g. "sub"
+     const char *name;                   // shown in setup, e.g. "English (Japanese voices)"
+     const char *description = nullptr;  // optional extra note shown under the choice
+-    const char *patch_file;             // relative to bundled_patch_directory()
++    const char *patch_file = nullptr;   // relative to bundled_patch_directory()
+     const char *source_sha256 = nullptr;
+     const char *target_sha256 = nullptr;
++    std::uint64_t source_size_bytes = 0u;
+     std::uint64_t target_size_bytes = 0u;
++    // Alternative deltas for multiple clean dumps of the same release. When
++    // non-empty, overrides the single patch_file/source_sha256 fields above.
++    std::span<const DiscPatchDelta> deltas = {};
+ };
+ 
+ struct GameProfile {
+diff --git a/host/ui/setup_screens.cpp b/host/ui/setup_screens.cpp
+index da8695f..fca8b36 100644
+--- a/host/ui/setup_screens.cpp
++++ b/host/ui/setup_screens.cpp
+@@ -222,6 +222,17 @@ std::optional<install::ImageStorage> SetupScreens::choose_storage([[maybe_unused
+             begin_content();
+             paragraph(std::string(portablekit::game().game_title) + " (" + portablekit::game().disc_id_display + ") verified.",
+                       colors::kGood);
++            if (info.pre_patched && info.variant != nullptr) {
++                ImGui::Dummy({0.0f, font() * 0.25f});
++                paragraph("Pre-applied patch detected: " + std::string(info.variant->name) +
++                              ". Setup will install it directly without re-applying a disc patch.",
++                          colors::kTextDim);
++            } else if (!portablekit::game().disc_patches.empty() && !info.patchable) {
++                ImGui::Dummy({0.0f, font() * 0.25f});
++                paragraph("Modified disc image detected; bundled patches require an unmodified disc, so it will be "
++                          "installed as-is.",
++                          colors::kTextDim);
++            }
+             ImGui::Dummy({0.0f, font() * 0.6f});
+ 
+             std::string copy_note = "Needs " + human_size(needed);
+diff --git a/tests/installer_tests.cpp b/tests/installer_tests.cpp
+new file mode 100644
+index 0000000..55d7049
+--- /dev/null
++++ b/tests/installer_tests.cpp
+@@ -0,0 +1,444 @@
++#include "app_paths.hpp"
++#include "crypto_keys.hpp"
++#include "install/executable_preparation.hpp"
++#include "install/installer.hpp"
++#include "install/user_data.hpp"
++#include "profile.hpp"
++#include "psprecomp/sha256.hpp"
++#include "tiny_aes/aes.h"
++
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace {
++
++namespace fs = std::filesystem;
++using Block = std::array<std::uint8_t, 16>;
++
++constexpr std::uint32_t kSector = 2048u;
++constexpr std::uint32_t kTestTag = 0xD91613F0u;
++constexpr Block kTestTagKey = {0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
++                               0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F};
++
++void check(bool cond, const char *msg) {
++    if (!cond) throw std::runtime_error(msg);
++}
++
++void write_le16(std::vector<std::uint8_t> &buf, std::size_t off, std::uint16_t v) {
++    buf[off] = static_cast<std::uint8_t>(v & 0xFFu);
++    buf[off + 1u] = static_cast<std::uint8_t>((v >> 8u) & 0xFFu);
++}
++
++void write_le32(std::vector<std::uint8_t> &buf, std::size_t off, std::uint32_t v) {
++    write_le16(buf, off, static_cast<std::uint16_t>(v & 0xFFFFu));
++    write_le16(buf, off + 2u, static_cast<std::uint16_t>((v >> 16u) & 0xFFFFu));
++}
++
++void write_be32(std::vector<std::uint8_t> &buf, std::size_t off, std::uint32_t v) {
++    buf[off] = static_cast<std::uint8_t>((v >> 24u) & 0xFFu);
++    buf[off + 1u] = static_cast<std::uint8_t>((v >> 16u) & 0xFFu);
++    buf[off + 2u] = static_cast<std::uint8_t>((v >> 8u) & 0xFFu);
++    buf[off + 3u] = static_cast<std::uint8_t>(v & 0xFFu);
++}
++
++void cbc_encrypt(const Block &key, std::span<std::uint8_t> data) {
++    const Block zero_iv{};
++    AES_ctx ctx{};
++    AES_init_ctx_iv(&ctx, key.data(), zero_iv.data());
++    AES_CBC_encrypt_buffer(&ctx, data.data(), data.size());
++}
++
++void cbc_decrypt(const Block &key, std::span<std::uint8_t> data) {
++    const Block zero_iv{};
++    AES_ctx ctx{};
++    AES_init_ctx_iv(&ctx, key.data(), zero_iv.data());
++    AES_CBC_decrypt_buffer(&ctx, data.data(), data.size());
++}
++
++std::vector<std::uint8_t> wrap_psp_eboot(const std::vector<std::uint8_t> &elf, const Block &payload_key) {
++    const auto *keys = portablekit::crypto_keys();
++    check(keys != nullptr && keys->kirk(0x5Du) != nullptr && keys->kirk_cmd1.has_value(), "builtin keys");
++    const Block &kirk5d = *keys->kirk(0x5Du);
++    const Block &kirk1 = *keys->kirk_cmd1;
++
++    std::vector<std::uint8_t> mask;
++    for (std::uint8_t i = 0u; i < 9u; ++i) {
++        Block b = kTestTagKey;
++        b[0] = i;
++        mask.insert(mask.end(), b.begin(), b.end());
++    }
++    cbc_decrypt(kirk5d, mask);
++
++    Block wrapped = payload_key;
++    cbc_encrypt(kirk1, wrapped);
++    for (std::size_t i = 0u; i < 16u; ++i) wrapped[i] ^= mask[0x50u + i];
++    cbc_encrypt(kirk5d, wrapped);
++    for (std::size_t i = 0u; i < 16u; ++i) wrapped[i] ^= mask[0x10u + i];
++
++    std::vector<std::uint8_t> record(0x60u, 0u);
++    std::memcpy(record.data() + 0x24u, wrapped.data(), 16u);
++    cbc_encrypt(kirk5d, record);
++
++    std::vector<std::uint8_t> header(0x150u, 0u);
++    std::memcpy(header.data(), "~PSP", 4u);
++    write_le32(header, 0x28u, static_cast<std::uint32_t>(elf.size()));
++    header[0x7Cu] = 9u;
++    write_le32(header, 0xB0u, static_cast<std::uint32_t>(elf.size()));
++    write_le32(header, 0xD0u, kTestTag);
++    std::memcpy(header.data() + 0x140u, record.data() + 0x00u, 0x10u);
++    std::memcpy(header.data() + 0x12Cu, record.data() + 0x10u, 0x14u);
++    std::memcpy(header.data() + 0x80u, record.data() + 0x24u, 0x30u);
++    std::memcpy(header.data() + 0xC0u, record.data() + 0x54u, 0x0Cu);
++
++    const std::size_t padded = (elf.size() + 15u) & ~std::size_t{15u};
++    std::vector<std::uint8_t> payload(padded, 0u);
++    std::memcpy(payload.data(), elf.data(), elf.size());
++    cbc_encrypt(payload_key, payload);
++
++    header.insert(header.end(), payload.begin(), payload.end());
++    return header;
++}
++
++std::vector<std::uint8_t> make_param_sfo(const std::string &disc_id) {
++    std::vector<std::uint8_t> sfo(64u, 0u);
++    std::memcpy(sfo.data(), "\0PSF", 4u);
++    write_le32(sfo, 4u, 0x0101u);
++    write_le32(sfo, 8u, 36u);   // key table
++    write_le32(sfo, 12u, 48u);  // data table
++    write_le32(sfo, 16u, 1u);   // 1 entry
++    write_le16(sfo, 20u, 0u);
++    write_le16(sfo, 22u, 0x0204u);
++    write_le32(sfo, 24u, static_cast<std::uint32_t>(disc_id.size() + 1u));
++    write_le32(sfo, 28u, 16u);
++    write_le32(sfo, 32u, 0u);
++    std::memcpy(sfo.data() + 36u, "DISC_ID", 7u);
++    std::memcpy(sfo.data() + 48u, disc_id.data(), disc_id.size());
++    return sfo;
++}
++
++std::vector<std::uint8_t> iso_record(const std::string &name, std::uint32_t lba, std::uint32_t size, bool dir) {
++    std::size_t len = 33u + name.size();
++    len += len % 2u;
++    std::vector<std::uint8_t> rec(len, 0u);
++    rec[0] = static_cast<std::uint8_t>(len);
++    write_le32(rec, 2u, lba);
++    write_be32(rec, 6u, lba);
++    write_le32(rec, 10u, size);
++    write_be32(rec, 14u, size);
++    rec[25] = dir ? 2u : 0u;
++    rec[32] = static_cast<std::uint8_t>(name.size());
++    std::memcpy(rec.data() + 33u, name.data(), name.size());
++    return rec;
++}
++
++std::vector<std::uint8_t> make_iso(const std::string &disc_id, const std::vector<std::uint8_t> &eboot,
++                                   std::size_t total_sectors, std::uint8_t marker) {
++    std::vector<std::uint8_t> img(total_sectors * kSector, 0u);
++    img[16u * kSector] = 1u;
++    std::memcpy(img.data() + 16u * kSector + 1u, "CD001", 5u);
++    const auto root_rec = iso_record(std::string(1, '\0'), 18u, kSector, true);
++    std::memcpy(img.data() + 16u * kSector + 156u, root_rec.data(), 34u);
++
++    const auto sfo = make_param_sfo(disc_id);
++    auto place_records = [&](std::uint32_t sec, const std::vector<std::vector<std::uint8_t>> &recs) {
++        std::size_t off = sec * kSector;
++        for (const auto &r : recs) {
++            std::memcpy(img.data() + off, r.data(), r.size());
++            off += r.size();
++        }
++    };
++    place_records(18u, {iso_record(std::string(1, '\0'), 18u, kSector, true),
++                        iso_record("PSP_GAME", 19u, kSector, true)});
++    place_records(19u, {iso_record(std::string(1, '\0'), 19u, kSector, true),
++                        iso_record("PARAM.SFO;1", 21u, static_cast<std::uint32_t>(sfo.size()), false),
++                        iso_record("SYSDIR", 20u, kSector, true)});
++    place_records(20u, {iso_record(std::string(1, '\0'), 20u, kSector, true),
++                        iso_record("EBOOT.BIN;1", 22u, static_cast<std::uint32_t>(eboot.size()), false)});
++    std::memcpy(img.data() + 21u * kSector, sfo.data(), sfo.size());
++    std::memcpy(img.data() + 22u * kSector, eboot.data(), eboot.size());
++    img.back() = marker;
++    return img;
++}
++
++void append_varint(std::vector<std::uint8_t> &out, std::uint64_t n) {
++    std::vector<std::uint8_t> tmp;
++    tmp.push_back(static_cast<std::uint8_t>(n & 0x7Fu));
++    n >>= 7u;
++    while (n != 0u) {
++        tmp.push_back(static_cast<std::uint8_t>(0x80u | (n & 0x7Fu)));
++        n >>= 7u;
++    }
++    for (auto it = tmp.rbegin(); it != tmp.rend(); ++it) out.push_back(*it);
++}
++
++std::uint32_t calc_adler32(const std::vector<std::uint8_t> &data) {
++    std::uint32_t s1 = 1u, s2 = 0u;
++    for (std::uint8_t b : data) {
++        s1 = (s1 + b) % 65521u;
++        s2 = (s2 + s1) % 65521u;
++    }
++    return (s2 << 16u) | s1;
++}
++
++// Builds a single-window VCDIFF delta that verifies 16 bytes of `source` at 0
++// and emits `target` verbatim.
++std::vector<std::uint8_t> make_literal_vcdiff(const std::vector<std::uint8_t> &source,
++                                              const std::vector<std::uint8_t> &target) {
++    (void)source;
++    std::vector<std::uint8_t> inst = {1u}; // ADD size=0 (varint follows)
++    append_varint(inst, target.size());
++
++    std::vector<std::uint8_t> pre;
++    append_varint(pre, 16u); // VCD_SOURCE len=16, pos=0
++    append_varint(pre, 0u);
++
++    std::vector<std::uint8_t> body;
++    append_varint(body, target.size());
++    body.push_back(0x00u);
++    append_varint(body, target.size());
++    append_varint(body, inst.size());
++    append_varint(body, 0u);
++    const std::uint32_t adler = calc_adler32(target);
++    body.push_back(static_cast<std::uint8_t>((adler >> 24u) & 0xFFu));
++    body.push_back(static_cast<std::uint8_t>((adler >> 16u) & 0xFFu));
++    body.push_back(static_cast<std::uint8_t>((adler >> 8u) & 0xFFu));
++    body.push_back(static_cast<std::uint8_t>(adler & 0xFFu));
++    body.insert(body.end(), target.begin(), target.end());
++    body.insert(body.end(), inst.begin(), inst.end());
++
++    std::vector<std::uint8_t> out = {0xD6u, 0xC3u, 0xC4u, 0x00u, 0x00u, 0x05u}; // VCD_SOURCE | VCD_ADLER32
++    out.insert(out.end(), pre.begin(), pre.end());
++    append_varint(out, body.size());
++    out.insert(out.end(), body.begin(), body.end());
++    return out;
++}
++
++void write_bytes(const fs::path &p, const std::vector<std::uint8_t> &data) {
++    fs::create_directories(p.parent_path());
++    std::ofstream out(p, std::ios::binary | std::ios::trunc);
++    out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
++    check(static_cast<bool>(out), "write_bytes");
++}
++
++struct TestHashes {
++    std::string umd_eboot_sha;
++    std::string base_elf_sha;
++    std::string en_elf_sha;
++    std::string umd_iso_sha;
++    std::string psn_iso_sha;
++    std::string patched_umd_sha;
++    std::string patched_psn_sha;
++    std::uint64_t clean_iso_size{};
++    std::uint64_t patched_iso_size{};
++    portablekit::ProfileVariant variant{};
++    std::array<portablekit::DiscPatchDelta, 2> sub_deltas{};
++    std::array<portablekit::DiscPatch, 1> patches{};
++};
++
++TestHashes &state() {
++    static TestHashes s;
++    return s;
++}
++
++} // namespace
++
++namespace portablekit {
++
++const GameProfile &game() {
++    static GameProfile profile{
++        .app_name = "portablekit_installer_tests",
++        .project_name = "InstallerTest",
++        .env_prefix = "PKINSTTEST",
++        .data_organization = "PortableKit",
++        .data_application = "installer_tests",
++        .disc_id = "NPJH50588",
++        .disc_id_display = "NPJH-50588",
++        .game_title = "Test Game",
++        .executable_path_on_disc = "PSP_GAME/SYSDIR/EBOOT.BIN",
++        .param_sfo_path_on_disc = "PSP_GAME/PARAM.SFO",
++        .encrypted_executable_sha256 = "",
++        .executable_sha256 = "",
++        .decryption_tag = kTestTag,
++        .decryption_key = kTestTagKey,
++        .load_base = 0x08804000u,
++        .guest_ram_bytes = 32u * 1024u * 1024u,
++        .boot_path = "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN",
++        .overlay_slots = {},
++        .save_game_name = "NPJH50588",
++        .save_folders = {},
++        .adhoc_product_code = "NPJH50588",
++    };
++    TestHashes &s = state();
++    profile.encrypted_executable_sha256 = s.umd_eboot_sha.c_str();
++    profile.executable_sha256 = s.base_elf_sha.c_str();
++    profile.variants = {&s.variant, 1u};
++    profile.disc_patches = s.patches;
++    return profile;
++}
++
++} // namespace portablekit
++
++int main() {
++    using portablekit::install::ImageStorage;
++    using portablekit::install::InstallError;
++
++    const fs::path root = fs::temp_directory_path() / "portablekit_installer_tests";
++    std::error_code ec;
++    fs::remove_all(root, ec);
++    fs::create_directories(root / "patches");
++    portablekit::set_bundled_resource_directory(root);
++
++    std::vector<std::uint8_t> base_elf = {0x7Fu, 'E', 'L', 'F'};
++    base_elf.resize(80u, 0x41u);
++    std::vector<std::uint8_t> en_elf = {0x7Fu, 'E', 'L', 'F'};
++    en_elf.resize(80u, 0x5Au);
++
++    const Block umd_key = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
++    const Block psn_key = {99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 87, 86, 85, 84};
++    const auto umd_eboot = wrap_psp_eboot(base_elf, umd_key);
++    const auto psn_eboot = wrap_psp_eboot(base_elf, psn_key);
++    check(psprecomp::sha256_bytes(umd_eboot) != psprecomp::sha256_bytes(psn_eboot), "distinct encrypted hashes");
++
++    const auto umd_iso = make_iso("NPJH50588", umd_eboot, 28u, 0x11u);
++    const auto psn_iso = make_iso("NPJH50588", psn_eboot, 28u, 0x22u);
++    const auto patched_umd_iso = make_iso("NPJH50588", en_elf, 26u, 0x33u);
++    const auto patched_psn_iso = make_iso("NPJH50588", en_elf, 26u, 0x44u);
++    const auto trimmed_psn_iso = make_iso("NPJH50588", psn_eboot, 24u, 0x55u);
++
++    TestHashes &s = state();
++    s.umd_eboot_sha = psprecomp::sha256_bytes(umd_eboot);
++    s.base_elf_sha = psprecomp::sha256_bytes(base_elf);
++    s.en_elf_sha = psprecomp::sha256_bytes(en_elf);
++    s.umd_iso_sha = psprecomp::sha256_bytes(umd_iso);
++    s.psn_iso_sha = psprecomp::sha256_bytes(psn_iso);
++    s.patched_umd_sha = psprecomp::sha256_bytes(patched_umd_iso);
++    s.patched_psn_sha = psprecomp::sha256_bytes(patched_psn_iso);
++    s.clean_iso_size = umd_iso.size();
++    s.patched_iso_size = patched_umd_iso.size();
++    s.variant = {
++        .key = "en-test",
++        .name = "English translation (Test)",
++        .executable_sha256 = s.en_elf_sha.c_str(),
++        .shares_main_corpus = true,
++        .accept_at_install = true,
++        .pre_patched = true,
++    };
++    s.sub_deltas[0] = {
++        .patch_file = "umd_sub.xdelta",
++        .source_sha256 = s.umd_iso_sha.c_str(),
++        .target_sha256 = s.patched_umd_sha.c_str(),
++        .source_size_bytes = s.clean_iso_size,
++        .target_size_bytes = s.patched_iso_size,
++    };
++    s.sub_deltas[1] = {
++        .patch_file = "psn_sub.xdelta",
++        .source_sha256 = s.psn_iso_sha.c_str(),
++        .target_sha256 = s.patched_psn_sha.c_str(),
++        .source_size_bytes = s.clean_iso_size,
++        .target_size_bytes = s.patched_iso_size,
++    };
++    s.patches[0] = {
++        .key = "sub",
++        .name = "English (sub)",
++        .deltas = s.sub_deltas,
++    };
++
++    write_bytes(root / "patches" / "umd_sub.xdelta", make_literal_vcdiff(umd_iso, patched_umd_iso));
++    write_bytes(root / "patches" / "psn_sub.xdelta", make_literal_vcdiff(psn_iso, patched_psn_iso));
++
++    const fs::path umd_path = root / "umd.iso";
++    const fs::path psn_path = root / "psn.iso";
++    const fs::path prepatched_path = root / "prepatched.iso";
++    const fs::path trimmed_path = root / "trimmed.iso";
++    write_bytes(umd_path, umd_iso);
++    write_bytes(psn_path, psn_iso);
++    write_bytes(prepatched_path, patched_psn_iso);
++    write_bytes(trimmed_path, trimmed_psn_iso);
++
++    auto noop_progress = [](const std::string &, std::uint64_t, std::uint64_t) {};
++
++    // 1. Clean UMD ISO + sub patch.
++    {
++        const auto info = portablekit::install::check_image(umd_path);
++        check(!info.pre_patched && info.patchable, "umd_patchable");
++        const fs::path data_dir = root / "data_umd";
++        portablekit::install::install(umd_path, ImageStorage::Copy, data_dir, noop_progress, &s.patches[0]);
++        check(psprecomp::sha256_file(data_dir / "EBOOT.ELF") == s.en_elf_sha, "umd_patched_elf");
++        check(psprecomp::sha256_file(data_dir / "disc.iso") == s.patched_umd_sha, "umd_patched_iso");
++    }
++
++    // 2. Clean PSN ISO (different outer ~PSP SHA-256) + sub patch and unpatched.
++    {
++        const auto info = portablekit::install::check_image(psn_path);
++        check(!info.pre_patched && info.patchable, "psn_patchable");
++        const fs::path data_patched = root / "data_psn_patched";
++        portablekit::install::install(psn_path, ImageStorage::Copy, data_patched, noop_progress, &s.patches[0]);
++        check(psprecomp::sha256_file(data_patched / "EBOOT.ELF") == s.en_elf_sha, "psn_patched_elf");
++        check(psprecomp::sha256_file(data_patched / "disc.iso") == s.patched_psn_sha, "psn_patched_iso");
++
++        const fs::path data_raw = root / "data_psn_raw";
++        portablekit::install::install(psn_path, ImageStorage::InPlace, data_raw, noop_progress, nullptr);
++        check(psprecomp::sha256_file(data_raw / "EBOOT.ELF") == s.base_elf_sha, "psn_unpatched_elf");
++    }
++
++    // 3. Pre-patched ISO detected and installed (even when patch != nullptr and InPlace).
++    {
++        const auto info = portablekit::install::check_image(prepatched_path);
++        check(info.pre_patched && !info.patchable && info.variant == &s.variant, "prepatched_detected");
++
++        const fs::path data_copy = root / "data_pre_copy";
++        portablekit::install::install(prepatched_path, ImageStorage::Copy, data_copy, noop_progress, &s.patches[0]);
++        check(psprecomp::sha256_file(data_copy / "EBOOT.ELF") == s.en_elf_sha, "prepatched_copy_elf");
++        check(psprecomp::sha256_file(data_copy / "disc.iso") == s.patched_psn_sha, "prepatched_copy_iso");
++
++        const fs::path data_inplace = root / "data_pre_inplace";
++        portablekit::install::install(prepatched_path, ImageStorage::InPlace, data_inplace, noop_progress,
++                                      &s.patches[0]);
++        check(psprecomp::sha256_file(data_inplace / "EBOOT.ELF") == s.en_elf_sha, "prepatched_inplace_elf");
++        check(!fs::exists(data_inplace / "disc.iso"), "prepatched_inplace_no_copy");
++    }
++
++    // 4. Trimmed/modified ISO with valid ~PSP executable: works unpatched, refused for VCDIFF patch.
++    {
++        const auto info = portablekit::install::check_image(trimmed_path);
++        check(!info.pre_patched && !info.patchable, "trimmed_not_patchable");
++
++        const fs::path data_trim = root / "data_trimmed";
++        portablekit::install::install(trimmed_path, ImageStorage::InPlace, data_trim, noop_progress, nullptr);
++        check(psprecomp::sha256_file(data_trim / "EBOOT.ELF") == s.base_elf_sha, "trimmed_unpatched_elf");
++
++        bool rejected_patch = false;
++        try {
++            portablekit::install::install(trimmed_path, ImageStorage::Copy, root / "data_trim_fail", noop_progress,
++                                          &s.patches[0]);
++        } catch (const InstallError &) {
++            rejected_patch = true;
++        }
++        check(rejected_patch, "trimmed_patch_rejected");
++    }
++
++    // 5. Unknown plain ELF is still refused.
++    {
++        std::vector<std::uint8_t> unknown_elf = {0x7Fu, 'E', 'L', 'F', 1, 2, 3, 4};
++        const fs::path unknown_path = root / "unknown.iso";
++        write_bytes(unknown_path, make_iso("NPJH50588", unknown_elf, 24u, 0x99u));
++        bool rejected = false;
++        try {
++            (void)portablekit::install::check_image(unknown_path);
++        } catch (const InstallError &) {
++            rejected = true;
++        }
++        check(rejected, "unknown_elf_rejected");
++    }
++
++    fs::remove_all(root, ec);
++    std::cout << "portablekit_installer_tests: all passed\n";
++    return 0;
++}

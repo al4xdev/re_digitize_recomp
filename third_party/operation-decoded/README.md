@@ -21,11 +21,12 @@ unmodified** (see the hashes). They are included
 Use is non-commercial. These files will be removed on request of the authors.
 
 `data/<MD5>_sub.xdelta` / `_dub.xdelta` are xdelta3 (VCDIFF) deltas against the
-Japanese disc image whose MD5 is the file-name prefix (`031400B3...` is the
-disc this project uses, NPJH-50588). `sub` keeps the Japanese voices with
-English text, `dub` has English voices. The `512BA707...` pair is for a
-different Japanese dump and is not used by the tools. The authors' Windows
-patcher executables are not included.
+Japanese disc image whose MD5 is the file-name prefix (`031400B3...` for the
+Japanese UMD release of NPJH-50588, and `512BA707...` for the Japanese PSN
+release of NPJH-50588). `sub` keeps the Japanese voices with English text,
+`dub` has English voices. Both pairs are supported by the native installer and
+by `redigitize setup`. The authors' Windows patcher executables are not
+included.
 
 ## Files (sha256)
 

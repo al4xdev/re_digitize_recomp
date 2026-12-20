@@ -7,17 +7,18 @@ nothing generated is committed.
 
 ## Quick start
 
-From the repository root, with the original Japanese ISO (NPJH-50588) anywhere:
+From the repository root, with a Japanese ISO (NPJH-50588, UMD or PSN) or an Operation Decoded v1.1 patched ISO anywhere:
 
 ```sh
-uv run --project tools python -I -m redigitize setup --iso <path-to-japanese-iso>
+uv run --project tools python -I -m redigitize setup --iso <path-to-iso>
 uv run --project tools python -I -m redigitize doctor
 ```
 
-`setup` checks the ISO hash, extracts the disc, applies the English fan
-translation from `third_party/operation-decoded/` and exports the strings. It
-is idempotent: steps whose outputs already exist with the right hashes are
-skipped. Everything lands under one gitignored root, `.local/`:
+`setup` inspects the ISO, extracts the disc, applies the matching English fan
+translation delta from `third_party/operation-decoded/` (or detects that the
+translation patch was already applied and skips patching), and exports the
+strings. It is idempotent: steps whose outputs already exist with the right
+hashes are skipped. Everything lands under one gitignored root, `.local/`:
 
 ```text
 .local/disc/jp/             extracted Japanese disc
@@ -33,7 +34,7 @@ Run the tests with `uv run --project tools python -I -m unittest discover -s too
 
 | Command | What it does |
 |---|---|
-| `setup --iso PATH [--patch sub\|dub\|none] [--out DIR]` | Verify the ISO, extract, patch, export strings. `sub` (default) = Japanese voices + English text, `dub` = English voices, `none` = Japanese only. Rejects a non-clean ISO; an already patched one (plain-ELF `EBOOT.BIN`) gets a specific message. |
+| `setup --iso PATH [--patch sub\|dub\|none] [--out DIR]` | Inspect the ISO, extract, patch, export strings. `sub` (default) = Japanese voices + English text, `dub` = English voices, `none` = Japanese only. Accepts clean Japanese UMD and PSN ISOs, detects pre-patched Operation Decoded v1.1 ISOs automatically, and allows `--patch none` on compatible modified Japanese ISOs. |
 | `doctor [--iso PATH] [--out DIR]` | Shows what is set up and what is missing, with the command that fixes each item. Exit code 1 when something is missing. |
 | `iso list ISO` / `iso extract ISO --out DIR [--file PATH]` | PSP ISO 9660 reader (bsdtar cannot open these). |
 | `patch apply --source F --delta F --out F` | Apply an xdelta3/VCDIFF patch (streaming, Adler-32 verified). |
